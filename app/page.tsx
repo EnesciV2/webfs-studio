@@ -13,8 +13,11 @@ import {
   type HardwareFeature,
   type SensorType,
 } from "./firmware";
-
-type Target = "generic" | "arduino" | "espidf";
+import {
+  getPlatformProfile,
+  PLATFORM_PROFILES,
+  type FirmwareTarget,
+} from "./platforms";
 
 type WebAsset = {
   id: string;
@@ -24,7 +27,7 @@ type WebAsset = {
 };
 
 type GeneratorOptions = {
-  target: Target;
+  target: FirmwareTarget;
   prefix: string;
   bytesPerLine: number;
   nullTerminate: boolean;
@@ -41,7 +44,7 @@ const FEATURE_DEFINITIONS: Array<{
   id: HardwareFeature;
   label: string;
   description: string;
-  pins: Array<{ key: PinKey; label: string; output: boolean }>;
+  pins: Array<{ key: PinKey; label: string; output: boolean; pwm?: boolean }>;
 }> = [
   {
     id: "led",
@@ -60,7 +63,7 @@ const FEATURE_DEFINITIONS: Array<{
     label: "DC motor",
     description: "PWM, yön ve güvenli başlangıç",
     pins: [
-      { key: "motorPwm", label: "PWM", output: true },
+      { key: "motorPwm", label: "PWM", output: true, pwm: true },
       { key: "motorIn1", label: "IN1", output: true },
       { key: "motorIn2", label: "IN2", output: true },
     ],
@@ -85,19 +88,78 @@ const FEATURE_DEFINITIONS: Array<{
   },
 ];
 
-function createDefaultFirmwareConfig(): FirmwareConfig {
+const TARGET_DEFAULT_PINS: Record<FirmwareTarget, FirmwareConfig["pins"]> = {
+  "arduino-esp32": { ...DEFAULT_FIRMWARE_CONFIG.pins },
+  "arduino-mega-w5500": {
+    led: 2,
+    button: 3,
+    motorPwm: 5,
+    motorIn1: 6,
+    motorIn2: 7,
+    temperature: 54,
+    relay: 8,
+    servo: 9,
+  },
+  "stm32duino-w5500": {
+    led: 2,
+    button: 3,
+    motorPwm: 5,
+    motorIn1: 6,
+    motorIn2: 7,
+    temperature: 14,
+    relay: 8,
+    servo: 9,
+  },
+  "stm32cube-lwip": { ...DEFAULT_FIRMWARE_CONFIG.pins },
+  "esp-idf": { ...DEFAULT_FIRMWARE_CONFIG.pins },
+  "generic-hal": { ...DEFAULT_FIRMWARE_CONFIG.pins },
+};
+
+const SUPPORT_LABELS = {
+  "source-generator": "Kaynak üretimi",
+  "experimental-source": "Deneysel kaynak",
+  "integration-scaffold": "Entegrasyon iskeleti",
+  "portable-scaffold": "Portable HAL",
+} as const;
+
+const NETWORK_LABELS = {
+  wifi: "Dahili Wi‑Fi",
+  "w5500-ethernet": "Harici W5500 · SPI",
+  lwip: "Kart Ethernet PHY + lwIP",
+  "esp-netif": "Wi‑Fi/Ethernet · esp-netif",
+  "hal-provided": "Kullanıcı ağ HAL'i",
+} as const;
+
+function primaryFirmwareFile(target: FirmwareTarget) {
+  return {
+    "arduino-esp32": "firmware_arduino_esp32.ino",
+    "arduino-mega-w5500": "firmware_arduino_mega_w5500.ino",
+    "stm32duino-w5500": "firmware_stm32duino_w5500.ino",
+    "stm32cube-lwip": "device_portable_hal.h",
+    "esp-idf": "device_portable_hal.h",
+    "generic-hal": "device_portable_hal.h",
+  }[target];
+}
+
+function createDefaultFirmwareConfig(target: FirmwareTarget = "arduino-esp32"): FirmwareConfig {
   return {
     features: { ...DEFAULT_FIRMWARE_CONFIG.features },
-    pins: { ...DEFAULT_FIRMWARE_CONFIG.pins },
+    pins: { ...TARGET_DEFAULT_PINS[target] },
     sensorType: DEFAULT_FIRMWARE_CONFIG.sensorType,
     customChannels: [],
   };
 }
 
-function validateFirmwareConfig(config: FirmwareConfig) {
+function validateFirmwareConfig(
+  config: FirmwareConfig,
+  target: FirmwareTarget,
+  assetBytes: number,
+) {
+  const profile = getPlatformProfile(target);
   const errors: string[] = [];
   const claims = new Map<number, string[]>();
   const outputPins = new Set<number>();
+  const pwmPins = new Set<number>();
 
   for (const feature of FEATURE_DEFINITIONS) {
     if (!config.features[feature.id]) continue;
@@ -105,6 +167,7 @@ function validateFirmwareConfig(config: FirmwareConfig) {
       const pin = config.pins[field.key];
       claims.set(pin, [...(claims.get(pin) ?? []), `${feature.label} · ${field.label}`]);
       if (field.output) outputPins.add(pin);
+      if (field.pwm) pwmPins.add(pin);
     }
   }
 
@@ -114,18 +177,39 @@ function validateFirmwareConfig(config: FirmwareConfig) {
     if (channel.kind === "digital-output" || channel.kind === "pwm-output") {
       outputPins.add(channel.pin);
     }
+    if (channel.kind === "pwm-output") pwmPins.add(channel.pin);
   }
 
-  for (const [pin, labels] of claims) {
-    if (!Number.isInteger(pin) || pin < 0 || pin > 39) {
-      errors.push(`${labels.join(" / ")}: GPIO 0–39 arasında olmalı.`);
-    } else if (labels.length > 1) {
-      errors.push(`GPIO ${pin} çakışıyor: ${labels.join(" / ")}.`);
+  if (profile.maxPin !== null) {
+    for (const [pin, labels] of claims) {
+      if (!Number.isInteger(pin) || pin < 0 || pin > profile.maxPin) {
+        errors.push(`${labels.join(" / ")}: pin 0–${profile.maxPin} arasında olmalı.`);
+      } else if (profile.reservedPins.includes(pin)) {
+        errors.push(`Pin ${pin}, ${profile.network} veya kart sistemi için ayrılmıştır.`);
+      } else if (labels.length > 1) {
+        errors.push(`Pin ${pin} çakışıyor: ${labels.join(" / ")}.`);
+      }
+    }
+
+    for (const pin of outputPins) {
+      if (profile.outputForbiddenPins.includes(pin)) {
+        errors.push(`Pin ${pin} yalnız giriş içindir; çıkış olarak kullanılamaz.`);
+      }
+    }
+
+    if (profile.pwmPins.length) {
+      for (const pin of pwmPins) {
+        if (!profile.pwmPins.includes(pin)) {
+          errors.push(`Pin ${pin}, ${profile.label} profilinde doğrulanmış bir PWM pini değildir.`);
+        }
+      }
     }
   }
 
-  for (const pin of outputPins) {
-    if (pin >= 34 && pin <= 39) errors.push(`GPIO ${pin} yalnız giriş içindir; çıkış olarak kullanılamaz.`);
+  if (profile.flashBudgetBytes !== null && assetBytes > profile.flashBudgetBytes) {
+    errors.push(
+      `Web paketi ${formatBytes(assetBytes)}; ${profile.label} için güvenli ${formatBytes(profile.flashBudgetBytes)} tahminini aşıyor.`,
+    );
   }
 
   const routeKeys = configuredRoutes(config).map((route) => `${route.method}:${route.path}`);
@@ -275,16 +359,15 @@ function bytesToC(bytes: Uint8Array, bytesPerLine: number, appendNull: boolean) 
 function generateWebFs(assets: WebAsset[], options: GeneratorOptions): GeneratedFile[] {
   const prefix = sanitizeIdentifier(options.prefix || "webfs").slice(0, 12);
   const guard = `${prefix.toUpperCase()}_GENERATED_H`;
+  const profile = getPlatformProfile(options.target);
   const symbols = assets.map((asset, index) => ({
     ...asset,
     symbol: `${prefix}_a${index}_${shortHash(asset.path)}`,
   }));
-  const targetComment = {
-    generic: "Generic C11",
-    arduino: "Arduino ESP32 (PROGMEM)",
-    espidf: "ESP-IDF",
-  }[options.target];
-  const storageMacro = options.target === "arduino" ? " WEBFS_STORAGE" : "";
+  const targetComment = `${profile.label} · ${profile.framework}`;
+  const usesProgmem =
+    profile.webfsStorage === "esp32-progmem" || profile.webfsStorage === "avr-progmem";
+  const storageMacro = usesProgmem ? " WEBFS_STORAGE" : "";
   const declarations = symbols
     .map((asset) => `extern const uint8_t ${asset.symbol}[];\nextern const size_t ${asset.symbol}_len;`)
     .join("\n");
@@ -336,7 +419,7 @@ const ${prefix}_file_t *${prefix}_find(const char *path);
 `;
 
   const arduinoPreamble =
-    options.target === "arduino"
+    usesProgmem
       ? `#if defined(ARDUINO)\n#include <pgmspace.h>\n#define WEBFS_STORAGE PROGMEM\n#else\n#define WEBFS_STORAGE\n#endif\n`
       : "";
   const source = `/* Embedded Web File System · ${targetComment} */
@@ -511,14 +594,14 @@ function downloadBlob(name: string, body: BlobPart, type: string) {
 
 export default function Home() {
   const initialOptions: GeneratorOptions = {
-    target: "arduino",
+    target: "arduino-esp32",
     prefix: "webfs",
     bytesPerLine: 12,
     nullTerminate: false,
   };
   const [assets, setAssets] = useState<WebAsset[]>(createDemoAssets);
   const [selectedId, setSelectedId] = useState("demo-index");
-  const [target, setTarget] = useState<Target>(initialOptions.target);
+  const [target, setTarget] = useState<FirmwareTarget>(initialOptions.target);
   const [prefix, setPrefix] = useState(initialOptions.prefix);
   const [bytesPerLine, setBytesPerLine] = useState(initialOptions.bytesPerLine);
   const [nullTerminate, setNullTerminate] = useState(initialOptions.nullTerminate);
@@ -531,6 +614,7 @@ export default function Home() {
         createDefaultFirmwareConfig(),
         discoverApiEndpoints(demo),
         initialOptions.prefix,
+        initialOptions.target,
       ),
     ];
   });
@@ -540,7 +624,7 @@ export default function Home() {
   const [isDragging, setIsDragging] = useState(false);
   const [usingStarterDemo, setUsingStarterDemo] = useState(true);
   const [dirty, setDirty] = useState(false);
-  const [notice, setNotice] = useState("LED + Buton tam firmware örneği hazır");
+  const [notice, setNotice] = useState("LED + Buton çoklu kart örneği hazır");
   const [copied, setCopied] = useState(false);
   const [pastedHtml, setPastedHtml] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -550,9 +634,13 @@ export default function Home() {
   const selectedAsset = assets.find((asset) => asset.id === selectedId) ?? assets[0];
   const activeFile = generated.find((file) => file.name === activeOutput) ?? generated[0];
   const hasIndex = assets.some((asset) => asset.path === "/index.html");
+  const targetProfile = getPlatformProfile(target);
   const discoveredEndpoints = useMemo(() => discoverApiEndpoints(assets), [assets]);
   const firmwareRoutes = useMemo(() => configuredRoutes(firmwareConfig), [firmwareConfig]);
-  const firmwareErrors = useMemo(() => validateFirmwareConfig(firmwareConfig), [firmwareConfig]);
+  const firmwareErrors = useMemo(
+    () => validateFirmwareConfig(firmwareConfig, target, totalBytes),
+    [firmwareConfig, target, totalBytes],
+  );
   const configuredRouteKeys = useMemo(
     () => new Set(firmwareRoutes.map((route) => `${route.method}:${route.path}`)),
     [firmwareRoutes],
@@ -627,21 +715,21 @@ export default function Home() {
   };
 
   const handleGenerate = () => {
-    if (!assets.length || (target === "arduino" && firmwareErrors.length)) return;
+    if (!assets.length || firmwareErrors.length) return;
     const webFiles = generateWebFs(assets, { target, prefix, bytesPerLine, nullTerminate });
-    const firmwareFiles =
-      target === "arduino"
-        ? generateFirmwareFiles(firmwareConfig, discoveredEndpoints, prefix)
-        : [];
+    const firmwareFiles = generateFirmwareFiles(
+      firmwareConfig,
+      discoveredEndpoints,
+      prefix,
+      target,
+    );
     const next = [...webFiles, ...firmwareFiles];
     setGenerated(next);
     setDirty(false);
     setNotice(
-      target === "arduino"
-        ? `${assets.length} web varlığı + ${firmwareRoutes.length} API rotası üretildi`
-        : `${assets.length} web varlığı paketlendi · bu hedefte donanım adaptörü ayrıca gerekir`,
+      `${targetProfile.label}: ${assets.length} web varlığı + ${firmwareRoutes.length} API rotası · ${SUPPORT_LABELS[targetProfile.firmwareSupport]}`,
     );
-    setActiveOutput(target === "arduino" ? "firmware_arduino_esp32.ino" : "webfs_generated.c");
+    setActiveOutput(primaryFirmwareFile(target));
   };
 
   const loadDemo = () => {
@@ -649,12 +737,12 @@ export default function Home() {
     setAssets(demo);
     setSelectedId("demo-index");
     setUsingStarterDemo(true);
-    setFirmwareConfig(createDefaultFirmwareConfig());
-    setTarget("arduino");
+    setFirmwareConfig(createDefaultFirmwareConfig("arduino-esp32"));
+    setTarget("arduino-esp32");
     setLedOn(false);
     setButtonCount(0);
     setDirty(true);
-    setNotice("LED + Buton tam firmware örneği yeniden yüklendi");
+    setNotice("LED + Buton çoklu kart örneği yeniden yüklendi");
   };
 
   const copyOutput = async () => {
@@ -673,6 +761,21 @@ export default function Home() {
     setFirmwareConfig(updater);
     setDirty(true);
     setNotice("Donanım veya API ayarı değişti · yeniden üretin");
+  };
+
+  const selectTarget = (nextTarget: FirmwareTarget) => {
+    setTarget(nextTarget);
+    setDirty(true);
+    const profile = getPlatformProfile(nextTarget);
+    setNotice(`${profile.label} seçildi · pinleri ve ağ gereksinimini doğrulayın`);
+  };
+
+  const applyTargetPinDefaults = () => {
+    updateFirmwareConfig((current) => ({
+      ...current,
+      pins: { ...TARGET_DEFAULT_PINS[target] },
+    }));
+    setNotice(`${targetProfile.label} için önerilen başlangıç pinleri uygulandı`);
   };
 
   const toggleFeature = (feature: HardwareFeature) => {
@@ -778,7 +881,7 @@ export default function Home() {
           <h1>Web arayüzünü<br /><em>donanıma bağla.</em></h1>
         </div>
         <div className="intro-copy">
-          <p>HTML, CSS ve JavaScript dosyalarını C byte dizilerine dönüştür; LED, motor, sensör ve özel cihaz API&apos;leri için ESP32 firmware paketini birlikte üret.</p>
+          <p>HTML, CSS ve JavaScript dosyalarını C byte dizilerine dönüştür; ESP32, Arduino, STM32 ve diğer kartlar için ağ, donanım API&apos;si ve hedefe özel firmware kaynağını birlikte üret.</p>
           <div className="flow-line" aria-label="İşlem akışı">
             <span><b>01</b> Web&apos;i yükle</span><i>→</i><span><b>02</b> Donanımı seç</span><i>→</i><span><b>03</b> API&apos;yi eşle</span><i>→</i><span><b>04</b> Üret</span>
           </div>
@@ -904,26 +1007,35 @@ export default function Home() {
           </div>
 
           <fieldset className="field-group target-options">
-            <legend>HEDEF PLATFORM</legend>
-            {([
-              ["generic", "Generic C", "C11 uyumlu"],
-              ["arduino", "Arduino ESP32", "Tam firmware · Core 3.x"],
-              ["espidf", "ESP-IDF", "Şimdilik WebFS varlıkları"],
-            ] as const).map(([value, label, detail]) => (
-              <label key={value} htmlFor={`target-${value}`} aria-label={`${label}: ${detail}`} className={target === value ? "is-selected" : ""}>
+            <legend>KART · FRAMEWORK · AĞ</legend>
+            <div className="target-grid">
+            {Object.values(PLATFORM_PROFILES).map((profile) => (
+              <label key={profile.id} htmlFor={`target-${profile.id}`} aria-label={`${profile.label}: ${profile.framework}, ${NETWORK_LABELS[profile.network]}, ${SUPPORT_LABELS[profile.firmwareSupport]}`} className={target === profile.id ? "is-selected" : ""}>
                 <input
-                  id={`target-${value}`}
+                  id={`target-${profile.id}`}
                   type="radio"
                   name="target"
-                  value={value}
-                  checked={target === value}
-                  onChange={() => { setTarget(value); markDirty(); }}
+                  value={profile.id}
+                  checked={target === profile.id}
+                  onChange={() => selectTarget(profile.id)}
+                  aria-describedby={`target-detail-${profile.id}`}
                 />
                 <i aria-hidden="true" />
-                <span><strong>{label}</strong><small>{detail}</small></span>
+                <span className="target-card-copy">
+                  <span><strong>{profile.label}</strong><b data-support={profile.firmwareSupport}>{SUPPORT_LABELS[profile.firmwareSupport]}</b></span>
+                  <small id={`target-detail-${profile.id}`}>{profile.framework} · {NETWORK_LABELS[profile.network]}</small>
+                </span>
               </label>
             ))}
+            </div>
           </fieldset>
+
+          <div className="target-profile-summary" aria-live="polite">
+            <div><span>SEÇİLEN PROFİL</span><strong>{targetProfile.label}</strong></div>
+            <p>{targetProfile.notes[0]}</p>
+            {targetProfile.reservedPins.length > 0 && <small>Ayrılmış pinler: {targetProfile.reservedPins.join(", ")}</small>}
+            {targetProfile.maxPin === null ? <small>Pin eşlemesi hedef HAL/BSP projesinde yapılır.</small> : <button type="button" onClick={applyTargetPinDefaults}>Önerilen pinleri uygula</button>}
+          </div>
 
           <div className="field-group">
             <label className="text-label" htmlFor="prefix">SEMBOL ÖNEKİ</label>
@@ -935,9 +1047,9 @@ export default function Home() {
             <div className="switch-setting"><span>NULL SONLANDIR</span><button type="button" role="switch" aria-label="C dizilerini null byte ile sonlandır" aria-checked={nullTerminate} className={nullTerminate ? "is-on" : ""} onClick={() => { setNullTerminate((value) => !value); markDirty(); }}><i /></button></div>
           </div>
 
-          <div className={`validation-box${hasIndex ? " is-valid" : " is-warning"}`}>
-            <i aria-hidden="true">{hasIndex ? "✓" : "!"}</i>
-            <div><strong>{hasIndex ? "Paket doğrulandı" : "index.html bulunamadı"}</strong><span>{hasIndex ? `${assets.length} rota · çakışma yok` : "Kök rota otomatik çalışmayacak"}</span></div>
+          <div className={`validation-box${hasIndex && !firmwareErrors.length ? " is-valid" : " is-warning"}`}>
+            <i aria-hidden="true">{hasIndex && !firmwareErrors.length ? "✓" : "!"}</i>
+            <div><strong>{!hasIndex ? "index.html bulunamadı" : firmwareErrors.length ? `${firmwareErrors.length} hedef ayarı düzeltilmeli` : "Paket doğrulandı"}</strong><span>{!hasIndex ? "Kök rota otomatik çalışmayacak" : firmwareErrors.length ? "Aşağıdaki pin ve bellek tanılarını kontrol edin" : `${assets.length} varlık · ${targetProfile.label}`}</span></div>
           </div>
 
           <p className="hex-explainer"><strong>HEX nedir?</strong> Çıktı C içindeki hexadecimal byte dizisidir; doğrudan Intel HEX firmware dosyası değildir.</p>
@@ -947,8 +1059,8 @@ export default function Home() {
             <div><span>Flash tahmini</span><strong>{formatBytes(totalBytes + assets.length * 48)}</strong></div>
           </div>
 
-          <button className="generate-button" type="button" disabled={!assets.length || (target === "arduino" && firmwareErrors.length > 0)} onClick={handleGenerate}>
-            <span aria-hidden="true">⌁</span>{target === "arduino" ? "WebFS + firmware üret" : "WebFS dosyalarını üret"}<i aria-hidden="true">→</i>
+          <button className="generate-button" type="button" disabled={!assets.length || firmwareErrors.length > 0} onClick={handleGenerate}>
+            <span aria-hidden="true">⌁</span>{targetProfile.firmwareSupport.includes("scaffold") ? "WebFS + HAL iskeleti üret" : "WebFS + kaynak firmware üret"}<i aria-hidden="true">→</i>
           </button>
           <p className={`build-notice${dirty ? " is-dirty" : ""}`} aria-live="polite"><i /> {notice}</p>
         </aside>
@@ -961,7 +1073,11 @@ export default function Home() {
             <h2 id="firmware-title">Donanım &amp; API&apos;yi tanımla</h2>
             <p>Hazır donanımları seçin, GPIO pinlerini belirleyin. Yüklediğiniz sayfadaki sabit <code>fetch(&apos;/api/...&apos;)</code> çağrıları otomatik bulunur ve seçtiğiniz işlemlerle karşılaştırılır.</p>
           </div>
-          <span className="runtime-badge"><i /> ARDUINO ESP32 CORE 3.x</span>
+          <div className="runtime-badges">
+            <span className="runtime-badge"><i /> {targetProfile.label} · {targetProfile.framework}</span>
+            <span className="runtime-badge support-runtime">{SUPPORT_LABELS[targetProfile.firmwareSupport]}</span>
+            <span className="runtime-badge network-runtime">{NETWORK_LABELS[targetProfile.network]}</span>
+          </div>
         </div>
 
         <div className="firmware-layout">
@@ -991,15 +1107,19 @@ export default function Home() {
                         {feature.pins.map((field) => (
                           <label key={field.key}>
                             <span>{field.label}</span>
-                            <input
-                              type="number"
-                              min={0}
-                              max={39}
-                              inputMode="numeric"
-                              aria-label={`${feature.label} ${field.label} pini`}
-                              value={firmwareConfig.pins[field.key]}
-                              onChange={(event) => updatePin(field.key, Number(event.target.value))}
-                            />
+                            {targetProfile.maxPin === null ? (
+                              <output className="hal-pin-output">HAL / kart projesi</output>
+                            ) : (
+                              <input
+                                type="number"
+                                min={0}
+                                max={targetProfile.maxPin}
+                                inputMode="numeric"
+                                aria-label={`${feature.label} ${field.label} pini`}
+                                value={firmwareConfig.pins[field.key]}
+                                onChange={(event) => updatePin(field.key, Number(event.target.value))}
+                              />
+                            )}
                           </label>
                         ))}
                         {feature.id === "temperature" && (
@@ -1070,7 +1190,11 @@ export default function Home() {
                     {channel.kind !== "custom-hook" ? (
                       <label className="custom-pin">
                         <span>GPIO</span>
-                        <input type="number" min={0} max={39} value={channel.pin} onChange={(event) => updateCustomChannel(channel.id, { pin: Number(event.target.value) })} />
+                        {targetProfile.maxPin === null ? (
+                          <output className="hal-pin-output">HAL</output>
+                        ) : (
+                          <input type="number" min={0} max={targetProfile.maxPin} value={channel.pin} onChange={(event) => updateCustomChannel(channel.id, { pin: Number(event.target.value) })} />
+                        )}
                       </label>
                     ) : (
                       <div className="hook-label"><span>BAĞLANTI</span><strong>Kod hook&apos;u</strong></div>
@@ -1131,18 +1255,16 @@ export default function Home() {
             <div className={`diagnostic-card${firmwareErrors.length ? " has-errors" : ""}`}>
               <span className="diagnostic-icon" aria-hidden="true">{firmwareErrors.length ? "!" : "✓"}</span>
               <div>
-                <strong>{firmwareErrors.length ? "Yapılandırmayı düzeltin" : "Pin ve rota kontrolü geçti"}</strong>
+                <strong>{firmwareErrors.length ? "Yapılandırmayı düzeltin" : targetProfile.maxPin === null ? "API kontrolü geçti · pinler HAL'e bırakıldı" : "Pin ve rota kontrolü geçti"}</strong>
                 {firmwareErrors.length ? (
                   <ul>{firmwareErrors.map((error) => <li key={error}>{error}</li>)}</ul>
                 ) : (
-                  <p>Etkin pinlerde çakışma ve API yolu tekrarı bulunamadı.</p>
+                  <p>{targetProfile.maxPin === null ? "Kart-özel port/pin eşlemesi hedef projedeki HAL uygulamasında tamamlanacak." : "Etkin pinlerde çakışma, ayrılmış ağ pini ve API yolu tekrarı bulunamadı."}</p>
                 )}
               </div>
             </div>
 
-            {target !== "arduino" && (
-              <div className="target-limitation"><b>Bu hedef WebFS-only</b><p>Tam donanım firmware üretimi şu anda Arduino ESP32 Core 3.x hedefinde etkin. Diğer hedeflerde C byte dizileri üretilir ve platform adaptörü ayrıca gerekir.</p></div>
-            )}
+            <div className="target-limitation"><b>{SUPPORT_LABELS[targetProfile.firmwareSupport]} · {targetProfile.label}</b><p>{targetProfile.notes[1] ?? targetProfile.notes[0]}</p></div>
 
             <div className="honesty-card">
               <span aria-hidden="true">↳</span>
@@ -1156,9 +1278,9 @@ export default function Home() {
         <div className="output-heading">
           <div>
             <p className="kicker"><span>GENERATED OUTPUT</span> / WEB + API + FIRMWARE</p>
-            <h2>Tam firmware paketi</h2>
+            <h2>Hedefe özel kaynak paketi</h2>
           </div>
-          <button type="button" className="download-package" onClick={() => downloadBlob("webfs-firmware-package.zip", createZip(generated), "application/zip")} disabled={dirty}>
+          <button type="button" className="download-package" onClick={() => downloadBlob(`webfs-${target}-package.zip`, createZip(generated), "application/zip")} disabled={dirty}>
             <span aria-hidden="true">↓</span> Paketi indir <small>.ZIP</small>
           </button>
         </div>
@@ -1178,11 +1300,11 @@ export default function Home() {
           <pre aria-label={`${activeFile?.name ?? "Üretilen dosya"} kod önizlemesi`}><code>{activeFile?.content}</code></pre>
         </div>
         <div className="integration-strip">
-          <div><span className="strip-number">01</span><p><strong>Paketi Arduino&apos;da aç</strong><small>firmware_arduino_esp32.ino</small></p></div>
+          <div><span className="strip-number">01</span><p><strong>Paketi hedef projeye ekle</strong><small>{primaryFirmwareFile(target)}</small></p></div>
           <i>→</i>
-          <div><span className="strip-number">02</span><p><strong>Wi-Fi ve pinleri doğrula</strong><small>API sözleşmesini kontrol et</small></p></div>
+          <div><span className="strip-number">02</span><p><strong>Ağ ve pinleri doğrula</strong><small>{NETWORK_LABELS[targetProfile.network]}</small></p></div>
           <i>→</i>
-          <div><span className="strip-number">03</span><p><strong>Firmware&apos;i derle ve yükle</strong><small>WebFS + cihaz API&apos;si birlikte</small></p></div>
+          <div><span className="strip-number">03</span><p><strong>Hedef toolchain ile derle</strong><small>{targetProfile.framework}</small></p></div>
         </div>
       </section>
 

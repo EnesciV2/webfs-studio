@@ -1,6 +1,12 @@
 /* Embedded C/C++ string literals intentionally retain escaped double quotes. */
 /* eslint-disable no-useless-escape */
 
+import { generatePortableFirmwareFiles } from "./portable-firmware";
+import {
+  getPlatformProfile,
+  type FirmwareTarget,
+} from "./platforms";
+
 export type HardwareFeature =
   | "led"
   | "button"
@@ -610,7 +616,9 @@ ${loopLines.join("\n")}
 function generateContract(
   config: FirmwareConfig,
   discovered: DiscoveredEndpoint[],
+  target: FirmwareTarget,
 ) {
+  const profile = getPlatformProfile(target);
   const configured = configuredRoutes(config);
   const keys = new Set(configured.map((route) => `${route.method}:${route.path}`));
   const routes = [
@@ -622,8 +630,11 @@ function generateContract(
 
   return JSON.stringify(
     {
-      schemaVersion: 1,
-      runtime: "arduino-esp32-core-3",
+      schemaVersion: 2,
+      target,
+      runtime: profile.framework,
+      firmwareSupport: profile.firmwareSupport,
+      network: profile.network,
       routes,
       hardware: {
         features: config.features,
@@ -643,15 +654,34 @@ function generateContract(
 function generateReadme(
   config: FirmwareConfig,
   discovered: DiscoveredEndpoint[],
+  target: FirmwareTarget,
 ) {
-  const dependencies = ["ESP32 Arduino Core 3.x"];
+  const profile = getPlatformProfile(target);
+  const dependencies = [profile.framework];
+  if (target === "arduino-mega-w5500" || target === "stm32duino-w5500") {
+    dependencies.push("Arduino Ethernet library + W5500 Ethernet hardware");
+  }
   if (config.features.temperature && config.sensorType === "dht22") {
     dependencies.push("Adafruit DHT sensor library");
   }
   if (config.features.temperature && config.sensorType === "ds18b20") {
     dependencies.push("OneWire", "DallasTemperature");
   }
-  if (config.features.servo) dependencies.push("ESP32Servo");
+  if (config.features.servo) {
+    dependencies.push(target === "arduino-esp32" ? "ESP32Servo" : "Servo-compatible target library");
+  }
+
+  const entryFile = {
+    "arduino-esp32": "firmware_arduino_esp32.ino",
+    "arduino-mega-w5500": "firmware_arduino_mega_w5500.ino",
+    "stm32duino-w5500": "firmware_stm32duino_w5500.ino",
+    "stm32cube-lwip": "target_http_adapter.c + device_portable_hal.c/.h",
+    "esp-idf": "target_http_adapter.c + device_portable_hal.c/.h",
+    "generic-hal": "target_http_adapter.c + device_portable_hal.c/.h",
+  }[target];
+  const isSourceEmitter =
+    profile.firmwareSupport === "source-generator" ||
+    profile.firmwareSupport === "experimental-source";
 
   const unresolved = discovered.filter((candidate) =>
     !configuredRoutes(config).some(
@@ -662,27 +692,38 @@ function generateReadme(
 
   return `# WebFS Studio firmware paketi
 
-Bu paket yalnız web dosyalarını değil, web arayüzünün konuşacağı ESP32 firmware
-adaptörünü ve API sözleşmesini de içerir.
+Hedef: ${profile.label} · ${profile.framework} · ${profile.network}
+
+Bu paket web dosyalarını, API sözleşmesini ve seçilen hedef için
+${isSourceEmitter ? "hedefe özgü başlangıç firmware kaynağını" : "taşınabilir entegrasyon/HAL iskeletini"} içerir.
+
+Destek seviyesi: ${profile.firmwareSupport}. Bu paket hedef kartın gerçek toolchain'iyle
+derlenip donanımda doğrulanmadan build-doğrulanmış firmware sayılmaz.
 
 ## Kullanım
 
 1. webfs_generated.c ve webfs_generated.h dosyalarını Arduino projesine ekleyin.
-2. firmware_arduino_esp32.ino dosyasını açın.
-3. WIFI_SSID ve WIFI_PASSWORD değerlerini düzenleyin.
-4. Aşağıdaki kütüphaneleri kurup ESP32'ye yükleyin.
+2. ${entryFile} dosyasını hedef projenize ekleyin.
+3. Kartın ağ, pinmux, clock ve bellek ayarlarını doğrulayın.
+4. Aşağıdaki framework/kütüphaneleri kurup hedef kartta derleyin.
 
 ## Gereksinimler
 
 ${dependencies.map((dependency) => `- ${dependency}`).join("\n")}
 
+## Hedef notları
+
+${profile.notes.map((note) => `- ${note}`).join("\n")}
+
 ## Güvenlik
 
 Üretilen API yerel ağ kullanımı için bir başlangıçtır. Motor, röle veya başka
 fiziksel çıkışlar internete açılacaksa kimlik doğrulama, hız sınırı, acil durdurma
-ve donanımsal emniyet katmanları eklenmelidir. İstek gövdeleri 512 byte ile
-sınırlıdır. Motor açılışta durur, yön değişiminde PWM kesilir ve yeni bir komut
-gelmezse 5 saniyelik watchdog motoru durdurur.
+ve donanımsal emniyet katmanları eklenmelidir.${
+  isSourceEmitter
+    ? " İstek gövdeleri 512 byte ile sınırlıdır. Motor açılışta durur, yön değişiminde PWM kesilir ve yeni bir komut gelmezse 5 saniyelik watchdog motoru durdurur."
+    : " Scaffold hedefte bu güvenlik davranışları gerçek HAL uygulamasında tamamlanmalıdır."
+}
 
 ## HTML içinde bulunup eşlenmeyen API'ler
 
@@ -705,19 +746,27 @@ export function generateFirmwareFiles(
   config: FirmwareConfig,
   discovered: DiscoveredEndpoint[],
   webfsPrefix: string,
+  target: FirmwareTarget = "arduino-esp32",
 ): FirmwareGeneratedFile[] {
+  const targetFiles: FirmwareGeneratedFile[] =
+    target === "arduino-esp32"
+      ? [
+          {
+            name: "firmware_arduino_esp32.ino",
+            content: generateArduinoFirmware(config, discovered, webfsPrefix),
+          },
+        ]
+      : generatePortableFirmwareFiles(target, config, discovered, webfsPrefix);
+
   return [
-    {
-      name: "firmware_arduino_esp32.ino",
-      content: generateArduinoFirmware(config, discovered, webfsPrefix),
-    },
+    ...targetFiles,
     {
       name: "api_contract.json",
-      content: generateContract(config, discovered),
+      content: generateContract(config, discovered, target),
     },
     {
       name: "FIRMWARE_README.md",
-      content: generateReadme(config, discovered),
+      content: generateReadme(config, discovered, target),
     },
   ];
 }

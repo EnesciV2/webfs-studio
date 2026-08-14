@@ -1008,15 +1008,20 @@ footer i {
   margin-bottom: 10px;
 }
 
+.target-grid {
+  display: grid;
+  gap: 7px;
+}
+
 .target-options label {
-  align-items: center;
+  align-items: flex-start;
   border: 1px solid #d7d9d2;
   cursor: pointer;
   display: flex;
   gap: 11px;
   margin-top: -1px;
-  min-height: 48px;
-  padding: 8px 11px;
+  min-height: 76px;
+  padding: 11px;
   position: relative;
 }
 
@@ -1043,6 +1048,7 @@ footer i {
   border-radius: 50%;
   display: block;
   height: 14px;
+  margin-top: 2px;
   position: relative;
   width: 14px;
 }
@@ -1055,10 +1061,16 @@ footer i {
   position: absolute;
 }
 
-.target-options label > span {
-  align-items: center;
-  display: flex;
+.target-options .target-card-copy {
+  display: block;
   flex: 1;
+  min-width: 0;
+}
+
+.target-card-copy > span {
+  align-items: flex-start;
+  display: flex;
+  gap: 8px;
   justify-content: space-between;
 }
 
@@ -1070,6 +1082,86 @@ footer i {
   color: #626a63;
   font-family: var(--mono);
   font-size: 10px;
+  line-height: 1.45;
+  margin-top: 7px;
+}
+
+.target-card-copy b {
+  background: #e6e9e1;
+  border: 1px solid #c5cac0;
+  color: #4f5951;
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 8px;
+  line-height: 1.2;
+  padding: 3px 5px;
+  text-transform: uppercase;
+}
+
+.target-card-copy b[data-support="source-generator"] {
+  background: #e1eed9;
+  border-color: #b3cba8;
+  color: #245a3d;
+}
+
+.target-card-copy b[data-support="experimental-source"] {
+  background: #f5ead4;
+  border-color: #d8bc83;
+  color: #724a0e;
+}
+
+.target-profile-summary {
+  background: #ecefe7;
+  border-bottom: 1px solid var(--line);
+  padding: 14px 20px;
+}
+
+.target-profile-summary span,
+.target-profile-summary strong,
+.target-profile-summary small {
+  display: block;
+}
+
+.target-profile-summary span,
+.target-profile-summary small {
+  color: #59625b;
+  font-family: var(--mono);
+  font-size: 9px;
+  line-height: 1.45;
+}
+
+.target-profile-summary strong {
+  font-size: 12px;
+  margin-top: 4px;
+}
+
+.target-profile-summary p {
+  color: #4d574f;
+  font-size: 10px;
+  line-height: 1.5;
+  margin: 8px 0;
+}
+
+.target-profile-summary small + small {
+  margin-top: 3px;
+}
+
+.target-profile-summary button {
+  background: transparent;
+  border: 1px solid #9eaa9a;
+  color: #315c40;
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 850;
+  margin-top: 10px;
+  min-height: 38px;
+  padding: 0 10px;
+  text-transform: uppercase;
+}
+
+.target-profile-summary button:hover {
+  background: #e1efcf;
 }
 
 .code-input {
@@ -1369,6 +1461,13 @@ footer i {
   padding: 2px 5px;
 }
 
+.runtime-badges {
+  align-items: flex-end;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
 .runtime-badge {
   align-items: center;
   background: #e9f1dc;
@@ -1384,6 +1483,18 @@ footer i {
   padding: 0 13px;
   text-transform: uppercase;
   white-space: nowrap;
+}
+
+.runtime-badge.support-runtime {
+  background: #f1eadc;
+  border-color: #cbb98f;
+  color: #6a4b17;
+}
+
+.runtime-badge.network-runtime {
+  background: #e5ecef;
+  border-color: #aebfc7;
+  color: #295466;
 }
 
 .runtime-badge i {
@@ -1587,7 +1698,8 @@ footer i {
 .feature-fields input,
 .feature-fields select,
 .custom-row input,
-.custom-row select {
+.custom-row select,
+.hal-pin-output {
   background: #fff;
   border: 1px solid #bfc5bb;
   color: var(--ink);
@@ -1597,6 +1709,15 @@ footer i {
   min-width: 0;
   padding: 0 10px;
   width: 100%;
+}
+
+.hal-pin-output {
+  align-items: center;
+  background: #e8ebe4;
+  color: #4c5a50;
+  display: flex;
+  font-family: var(--mono);
+  font-size: 10px;
 }
 
 .feature-fields input,
@@ -2260,6 +2381,10 @@ footer span:last-child {
     border-right: 1px solid var(--line);
   }
 
+  .target-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .firmware-layout {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -2319,6 +2444,10 @@ footer span:last-child {
     display: flex;
     flex-direction: column;
     gap: 20px;
+  }
+
+  .runtime-badges {
+    align-items: flex-start;
   }
 
   .firmware-heading > div > p:last-child {
@@ -2414,6 +2543,10 @@ footer span:last-child {
     padding: 0 18px;
   }
 
+  .target-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .dropzone {
     margin: 16px;
   }
@@ -2469,7 +2602,7 @@ footer span:last-child {
   }
 
   .feature-fields {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .sensor-select,

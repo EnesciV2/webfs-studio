@@ -7,8 +7,8 @@ export async function generateMetadata(): Promise<Metadata> {
   const host = requestHeaders.get("x-forwarded-host") ?? requestHeaders.get("host") ?? "localhost:3000";
   const protocol = requestHeaders.get("x-forwarded-proto") ?? (host.startsWith("localhost") ? "http" : "https");
   const origin = `${protocol}://${host}`;
-  const title = "WebFS Studio · Web Arayüzünden ESP32 Firmware Paketine";
-  const description = "HTML, CSS ve JavaScript dosyalarını C byte dizilerine dönüştürün; LED, motor, sensör ve özel API'ler için Arduino ESP32 firmware paketi üretin.";
+  const title = "WebFS Studio · Çoklu Kart WebFS ve Kaynak Kod Üreticisi";
+  const description = "Web varlıklarını gömülü C dizilerine dönüştürün; ESP32, Mega 2560, STM32 ve Generic HAL hedefleri için kaynak kod veya entegrasyon iskeleti oluşturun.";
 
   return {
     title,
@@ -17,13 +17,13 @@ export async function generateMetadata(): Promise<Metadata> {
       title,
       description,
       type: "website",
-      images: [{ url: `${origin}/og-firmware.png`, width: 1731, height: 909, alt: "WebFS Studio — web arayüzünü ESP32 donanımına bağlayan firmware üreticisi" }],
+      images: [{ url: `${origin}/og-multiboard.png`, width: 1731, height: 909, alt: "WebFS Studio — bir web arayüzünden ESP32, Arduino, STM32 ve taşınabilir HAL hedeflerine uzanan WebFS kaynak akışı" }],
     },
     twitter: {
       card: "summary_large_image",
       title,
       description,
-      images: [`${origin}/og-firmware.png`],
+      images: [`${origin}/og-multiboard.png`],
     },
   };
 }
