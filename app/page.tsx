@@ -1,6 +1,18 @@
 "use client";
 
 import { ChangeEvent, DragEvent, useMemo, useRef, useState } from "react";
+import {
+  configuredRoutes,
+  DEFAULT_FIRMWARE_CONFIG,
+  discoverApiEndpoints,
+  generateFirmwareFiles,
+  type CustomChannel,
+  type CustomChannelKind,
+  type DiscoveredEndpoint,
+  type FirmwareConfig,
+  type HardwareFeature,
+  type SensorType,
+} from "./firmware";
 
 type Target = "generic" | "arduino" | "espidf";
 
@@ -23,7 +35,121 @@ type GeneratedFile = {
   content: string;
 };
 
+type PinKey = keyof FirmwareConfig["pins"];
+
+const FEATURE_DEFINITIONS: Array<{
+  id: HardwareFeature;
+  label: string;
+  description: string;
+  pins: Array<{ key: PinKey; label: string; output: boolean }>;
+}> = [
+  {
+    id: "led",
+    label: "LED / dijital çıkış",
+    description: "Aç-kapat API'si ve durum alanı",
+    pins: [{ key: "led", label: "GPIO", output: true }],
+  },
+  {
+    id: "button",
+    label: "Buton sayacı",
+    description: "Debounce, sayaç ve sıfırlama API'si",
+    pins: [{ key: "button", label: "GPIO", output: false }],
+  },
+  {
+    id: "motor",
+    label: "DC motor",
+    description: "PWM, yön ve güvenli başlangıç",
+    pins: [
+      { key: "motorPwm", label: "PWM", output: true },
+      { key: "motorIn1", label: "IN1", output: true },
+      { key: "motorIn2", label: "IN2", output: true },
+    ],
+  },
+  {
+    id: "temperature",
+    label: "Sıcaklık sensörü",
+    description: "Önbellekli ölçüm ve hata durumu",
+    pins: [{ key: "temperature", label: "DATA / ADC", output: false }],
+  },
+  {
+    id: "relay",
+    label: "Röle",
+    description: "Kontrollü dijital çıkış API'si",
+    pins: [{ key: "relay", label: "GPIO", output: true }],
+  },
+  {
+    id: "servo",
+    label: "Servo",
+    description: "0–180° açı denetimi",
+    pins: [{ key: "servo", label: "PWM", output: true }],
+  },
+];
+
+function createDefaultFirmwareConfig(): FirmwareConfig {
+  return {
+    features: { ...DEFAULT_FIRMWARE_CONFIG.features },
+    pins: { ...DEFAULT_FIRMWARE_CONFIG.pins },
+    sensorType: DEFAULT_FIRMWARE_CONFIG.sensorType,
+    customChannels: [],
+  };
+}
+
+function validateFirmwareConfig(config: FirmwareConfig) {
+  const errors: string[] = [];
+  const claims = new Map<number, string[]>();
+  const outputPins = new Set<number>();
+
+  for (const feature of FEATURE_DEFINITIONS) {
+    if (!config.features[feature.id]) continue;
+    for (const field of feature.pins) {
+      const pin = config.pins[field.key];
+      claims.set(pin, [...(claims.get(pin) ?? []), `${feature.label} · ${field.label}`]);
+      if (field.output) outputPins.add(pin);
+    }
+  }
+
+  for (const channel of config.customChannels) {
+    if (channel.kind === "custom-hook") continue;
+    claims.set(channel.pin, [...(claims.get(channel.pin) ?? []), channel.name || "Özel kanal"]);
+    if (channel.kind === "digital-output" || channel.kind === "pwm-output") {
+      outputPins.add(channel.pin);
+    }
+  }
+
+  for (const [pin, labels] of claims) {
+    if (!Number.isInteger(pin) || pin < 0 || pin > 39) {
+      errors.push(`${labels.join(" / ")}: GPIO 0–39 arasında olmalı.`);
+    } else if (labels.length > 1) {
+      errors.push(`GPIO ${pin} çakışıyor: ${labels.join(" / ")}.`);
+    }
+  }
+
+  for (const pin of outputPins) {
+    if (pin >= 34 && pin <= 39) errors.push(`GPIO ${pin} yalnız giriş içindir; çıkış olarak kullanılamaz.`);
+  }
+
+  const routeKeys = configuredRoutes(config).map((route) => `${route.method}:${route.path}`);
+  for (const key of new Set(routeKeys)) {
+    if (routeKeys.filter((candidate) => candidate === key).length > 1) {
+      errors.push(`${key.replace(":", " ")} birden fazla donanıma bağlanmış.`);
+    }
+  }
+
+  const names = config.customChannels.map((channel) =>
+    channel.name.trim().toLocaleLowerCase("tr-TR").replace(/[^a-z0-9çğıöşü]+/g, "_"),
+  );
+  for (const name of new Set(names)) {
+    if (name && names.filter((candidate) => candidate === name).length > 1) {
+      errors.push(`Özel kanal adı yineleniyor: ${name}.`);
+    }
+  }
+
+  return errors;
+}
+
 const encoder = new TextEncoder();
+const MAX_PROJECT_FILES = 200;
+const MAX_PROJECT_BYTES = 10 * 1024 * 1024;
 
 const demoHtml = `<!doctype html>
 <html lang="tr">
@@ -385,7 +511,7 @@ function downloadBlob(name: string, body: BlobPart, type: string) {
 
 export default function Home() {
   const initialOptions: GeneratorOptions = {
-    target: "generic",
+    target: "arduino",
     prefix: "webfs",
     bytesPerLine: 12,
     nullTerminate: false,
@@ -396,14 +522,27 @@ export default function Home() {
   const [prefix, setPrefix] = useState(initialOptions.prefix);
   const [bytesPerLine, setBytesPerLine] = useState(initialOptions.bytesPerLine);
   const [nullTerminate, setNullTerminate] = useState(initialOptions.nullTerminate);
-  const [generated, setGenerated] = useState(() => generateWebFs(createDemoAssets(), initialOptions));
-  const [activeOutput, setActiveOutput] = useState("webfs_generated.c");
+  const [firmwareConfig, setFirmwareConfig] = useState<FirmwareConfig>(createDefaultFirmwareConfig);
+  const [generated, setGenerated] = useState<GeneratedFile[]>(() => {
+    const demo = createDemoAssets();
+    return [
+      ...generateWebFs(demo, initialOptions),
+      ...generateFirmwareFiles(
+        createDefaultFirmwareConfig(),
+        discoverApiEndpoints(demo),
+        initialOptions.prefix,
+      ),
+    ];
+  });
+  const [activeOutput, setActiveOutput] = useState("firmware_arduino_esp32.ino");
   const [ledOn, setLedOn] = useState(false);
   const [buttonCount, setButtonCount] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
+  const [usingStarterDemo, setUsingStarterDemo] = useState(true);
   const [dirty, setDirty] = useState(false);
-  const [notice, setNotice] = useState("LED + Buton örneği hazır");
+  const [notice, setNotice] = useState("LED + Buton tam firmware örneği hazır");
   const [copied, setCopied] = useState(false);
+  const [pastedHtml, setPastedHtml] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
 
@@ -411,9 +550,24 @@ export default function Home() {
   const selectedAsset = assets.find((asset) => asset.id === selectedId) ?? assets[0];
   const activeFile = generated.find((file) => file.name === activeOutput) ?? generated[0];
   const hasIndex = assets.some((asset) => asset.path === "/index.html");
+  const discoveredEndpoints = useMemo(() => discoverApiEndpoints(assets), [assets]);
+  const firmwareRoutes = useMemo(() => configuredRoutes(firmwareConfig), [firmwareConfig]);
+  const firmwareErrors = useMemo(() => validateFirmwareConfig(firmwareConfig), [firmwareConfig]);
+  const configuredRouteKeys = useMemo(
+    () => new Set(firmwareRoutes.map((route) => `${route.method}:${route.path}`)),
+    [firmwareRoutes],
+  );
+  const unresolvedEndpoints = useMemo(
+    () =>
+      discoveredEndpoints.filter(
+        (route) => !configuredRouteKeys.has(`${route.method}:${route.path}`),
+      ),
+    [configuredRouteKeys, discoveredEndpoints],
+  );
 
   const updateAssets = (next: WebAsset[], message: string) => {
     setAssets(next);
+    setUsingStarterDemo(false);
     setDirty(true);
     setNotice(message);
     if (!next.some((asset) => asset.id === selectedId)) setSelectedId(next[0]?.id ?? "");
@@ -421,10 +575,21 @@ export default function Home() {
 
   const addFiles = async (incoming: File[]) => {
     if (!incoming.length) return;
+    const baseAssets = usingStarterDemo ? [] : assets;
+    if (baseAssets.length + incoming.length > MAX_PROJECT_FILES) {
+      setNotice(`En fazla ${MAX_PROJECT_FILES} dosyalık proje yüklenebilir`);
+      return;
+    }
+    const incomingBytes = incoming.reduce((sum, file) => sum + file.size, 0);
+    const baseBytes = baseAssets.reduce((sum, asset) => sum + asset.bytes.length, 0);
+    if (baseBytes + incomingBytes > MAX_PROJECT_BYTES) {
+      setNotice(`Proje boyutu ${formatBytes(MAX_PROJECT_BYTES)} sınırını aşıyor`);
+      return;
+    }
     const rawPaths = incoming.map((file) => file.webkitRelativePath || file.name);
     const firstParts = rawPaths.map((path) => path.replaceAll("\\", "/").split("/")[0]);
     const commonRoot = firstParts.every((part) => part === firstParts[0]) && rawPaths.every((path) => path.includes("/"));
-    const existing = new Set(assets.map((asset) => asset.path.toLowerCase()));
+    const existing = new Set(baseAssets.map((asset) => asset.path.toLowerCase()));
     let renamed = 0;
     const nextAssets: WebAsset[] = [];
     for (let index = 0; index < incoming.length; index += 1) {
@@ -446,7 +611,7 @@ export default function Home() {
       }
     }
     if (!nextAssets.length) return;
-    updateAssets([...assets, ...nextAssets], `${nextAssets.length} dosya eklendi${renamed ? ` · ${renamed} çakışma yeniden adlandırıldı` : ""}`);
+    updateAssets([...baseAssets, ...nextAssets], `${nextAssets.length} dosya ${usingStarterDemo ? "örneğin yerine yüklendi" : "eklendi"}${renamed ? ` · ${renamed} çakışma yeniden adlandırıldı` : ""}`);
     setSelectedId(nextAssets[0].id);
   };
 
@@ -462,22 +627,34 @@ export default function Home() {
   };
 
   const handleGenerate = () => {
-    if (!assets.length) return;
-    const next = generateWebFs(assets, { target, prefix, bytesPerLine, nullTerminate });
+    if (!assets.length || (target === "arduino" && firmwareErrors.length)) return;
+    const webFiles = generateWebFs(assets, { target, prefix, bytesPerLine, nullTerminate });
+    const firmwareFiles =
+      target === "arduino"
+        ? generateFirmwareFiles(firmwareConfig, discoveredEndpoints, prefix)
+        : [];
+    const next = [...webFiles, ...firmwareFiles];
     setGenerated(next);
     setDirty(false);
-    setNotice(`${assets.length} varlık başarıyla paketlendi`);
-    setActiveOutput("webfs_generated.c");
+    setNotice(
+      target === "arduino"
+        ? `${assets.length} web varlığı + ${firmwareRoutes.length} API rotası üretildi`
+        : `${assets.length} web varlığı paketlendi · bu hedefte donanım adaptörü ayrıca gerekir`,
+    );
+    setActiveOutput(target === "arduino" ? "firmware_arduino_esp32.ino" : "webfs_generated.c");
   };
 
   const loadDemo = () => {
     const demo = createDemoAssets();
     setAssets(demo);
     setSelectedId("demo-index");
+    setUsingStarterDemo(true);
+    setFirmwareConfig(createDefaultFirmwareConfig());
+    setTarget("arduino");
     setLedOn(false);
     setButtonCount(0);
     setDirty(true);
-    setNotice("LED + Buton örneği yeniden yüklendi");
+    setNotice("LED + Buton tam firmware örneği yeniden yüklendi");
   };
 
   const copyOutput = async () => {
@@ -492,6 +669,96 @@ export default function Home() {
     setNotice("Ayar değişikliği üretim bekliyor");
   };
 
+  const updateFirmwareConfig = (updater: (current: FirmwareConfig) => FirmwareConfig) => {
+    setFirmwareConfig(updater);
+    setDirty(true);
+    setNotice("Donanım veya API ayarı değişti · yeniden üretin");
+  };
+
+  const toggleFeature = (feature: HardwareFeature) => {
+    updateFirmwareConfig((current) => ({
+      ...current,
+      features: { ...current.features, [feature]: !current.features[feature] },
+    }));
+  };
+
+  const updatePin = (key: PinKey, pin: number) => {
+    updateFirmwareConfig((current) => ({
+      ...current,
+      pins: { ...current.pins, [key]: pin },
+    }));
+  };
+
+  const updateCustomChannel = (id: string, patch: Partial<CustomChannel>) => {
+    updateFirmwareConfig((current) => ({
+      ...current,
+      customChannels: current.customChannels.map((channel) =>
+        channel.id === id ? { ...channel, ...patch } : channel,
+      ),
+    }));
+  };
+
+  const addCustomChannel = () => {
+    const number = firmwareConfig.customChannels.length + 1;
+    const channel: CustomChannel = {
+      id: `custom-${Date.now().toString(36)}`,
+      name: `Özel kanal ${number}`,
+      endpoint: `/api/custom-${number}`,
+      method: "PUT",
+      pin: 19,
+      kind: "custom-hook",
+    };
+    updateFirmwareConfig((current) => ({
+      ...current,
+      customChannels: [...current.customChannels, channel],
+    }));
+  };
+
+  const mapDiscoveredEndpoint = (route: DiscoveredEndpoint) => {
+    const name = route.path
+      .split("/")
+      .filter(Boolean)
+      .slice(-2)
+      .join(" ")
+      .replace(/[-_]+/g, " ");
+    const channel: CustomChannel = {
+      id: `discovered-${route.method}-${route.path}-${firmwareConfig.customChannels.length}`,
+      name: name || "Özel API",
+      endpoint: route.path,
+      method: route.method,
+      pin: 19,
+      kind: "custom-hook",
+    };
+    updateFirmwareConfig((current) => ({
+      ...current,
+      customChannels: [...current.customChannels, channel],
+    }));
+  };
+
+  const importPastedHtml = () => {
+    if (!pastedHtml.trim()) {
+      setNotice("Önce dönüştürülecek HTML kodunu yapıştırın");
+      return;
+    }
+    const bytes = encoder.encode(pastedHtml);
+    if (bytes.length > MAX_PROJECT_BYTES) {
+      setNotice(`HTML kodu ${formatBytes(MAX_PROJECT_BYTES)} sınırını aşıyor`);
+      return;
+    }
+    const baseAssets = usingStarterDemo
+      ? []
+      : assets.filter((asset) => asset.path.toLowerCase() !== "/index.html");
+    const htmlAsset: WebAsset = {
+      id: `pasted-index-${Date.now().toString(36)}`,
+      path: "/index.html",
+      mime: "text/html; charset=utf-8",
+      bytes,
+    };
+    updateAssets([htmlAsset, ...baseAssets], "Yapıştırılan HTML /index.html olarak hazırlandı");
+    setSelectedId(htmlAsset.id);
+    setPastedHtml("");
+  };
+
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -501,19 +768,19 @@ export default function Home() {
         </a>
         <div className="topbar-meta">
           <span className="privacy-note"><i /> Dosyalar cihazınızdan çıkmaz</span>
-          <a href="#integration">Entegrasyon notları <span aria-hidden="true">↗</span></a>
+          <a href="#firmware">Donanım &amp; API <span aria-hidden="true">↓</span></a>
         </div>
       </header>
 
       <section className="intro" id="top">
         <div>
-          <p className="kicker"><span>EMBEDDED TOOLCHAIN</span> / WEB ASSET PACKAGER</p>
-          <h1>Web arayüzünü<br /><em>firmware&apos;e göm.</em></h1>
+          <p className="kicker"><span>FULL-STACK EMBEDDED</span> / WEBFS + DEVICE API</p>
+          <h1>Web arayüzünü<br /><em>donanıma bağla.</em></h1>
         </div>
         <div className="intro-copy">
-          <p>HTML, CSS ve JavaScript dosyalarını mikrodenetleyicinin sunabileceği güvenli C byte dizilerine dönüştür.</p>
+          <p>HTML, CSS ve JavaScript dosyalarını C byte dizilerine dönüştür; LED, motor, sensör ve özel cihaz API&apos;leri için ESP32 firmware paketini birlikte üret.</p>
           <div className="flow-line" aria-label="İşlem akışı">
-            <span><b>01</b> Varlıkları ekle</span><i>→</i><span><b>02</b> Hedefi seç</span><i>→</i><span><b>03</b> Üret & indir</span>
+            <span><b>01</b> Web&apos;i yükle</span><i>→</i><span><b>02</b> Donanımı seç</span><i>→</i><span><b>03</b> API&apos;yi eşle</span><i>→</i><span><b>04</b> Üret</span>
           </div>
         </div>
       </section>
@@ -548,6 +815,21 @@ export default function Home() {
               {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
             />
           </div>
+
+          <details className="code-paste">
+            <summary>HTML kodu yapıştır <span aria-hidden="true">+</span></summary>
+            <div>
+              <label htmlFor="pasted-html">HTML KAYNAĞI</label>
+              <textarea
+                id="pasted-html"
+                value={pastedHtml}
+                spellCheck={false}
+                placeholder="<!doctype html>…"
+                onChange={(event) => setPastedHtml(event.target.value)}
+              />
+              <button type="button" onClick={importPastedHtml}>/index.html olarak kullan</button>
+            </div>
+          </details>
 
           <div className="asset-list-heading">
             <span>PAKET İÇERİĞİ</span>
@@ -625,8 +907,8 @@ export default function Home() {
             <legend>HEDEF PLATFORM</legend>
             {([
               ["generic", "Generic C", "C11 uyumlu"],
-              ["arduino", "Arduino ESP32", "PROGMEM · memory-mapped"],
-              ["espidf", "ESP-IDF", "HTTP server"],
+              ["arduino", "Arduino ESP32", "Tam firmware · Core 3.x"],
+              ["espidf", "ESP-IDF", "Şimdilik WebFS varlıkları"],
             ] as const).map(([value, label, detail]) => (
               <label key={value} htmlFor={`target-${value}`} aria-label={`${label}: ${detail}`} className={target === value ? "is-selected" : ""}>
                 <input
@@ -658,25 +940,225 @@ export default function Home() {
             <div><strong>{hasIndex ? "Paket doğrulandı" : "index.html bulunamadı"}</strong><span>{hasIndex ? `${assets.length} rota · çakışma yok` : "Kök rota otomatik çalışmayacak"}</span></div>
           </div>
 
+          <p className="hex-explainer"><strong>HEX nedir?</strong> Çıktı C içindeki hexadecimal byte dizisidir; doğrudan Intel HEX firmware dosyası değildir.</p>
+
           <div className="build-summary">
             <div><span>Dosyalar</span><strong>{assets.length}</strong></div>
             <div><span>Flash tahmini</span><strong>{formatBytes(totalBytes + assets.length * 48)}</strong></div>
           </div>
 
-          <button className="generate-button" type="button" disabled={!assets.length} onClick={handleGenerate}>
-            <span aria-hidden="true">⌁</span>C dosyalarını üret<i aria-hidden="true">→</i>
+          <button className="generate-button" type="button" disabled={!assets.length || (target === "arduino" && firmwareErrors.length > 0)} onClick={handleGenerate}>
+            <span aria-hidden="true">⌁</span>{target === "arduino" ? "WebFS + firmware üret" : "WebFS dosyalarını üret"}<i aria-hidden="true">→</i>
           </button>
           <p className={`build-notice${dirty ? " is-dirty" : ""}`} aria-live="polite"><i /> {notice}</p>
         </aside>
       </section>
 
+      <section className="firmware-builder" id="firmware" aria-labelledby="firmware-title">
+        <div className="firmware-heading">
+          <div>
+            <p className="kicker"><span>HARDWARE LAYER</span> / DECLARATIVE FIRMWARE</p>
+            <h2 id="firmware-title">Donanım &amp; API&apos;yi tanımla</h2>
+            <p>Hazır donanımları seçin, GPIO pinlerini belirleyin. Yüklediğiniz sayfadaki sabit <code>fetch(&apos;/api/...&apos;)</code> çağrıları otomatik bulunur ve seçtiğiniz işlemlerle karşılaştırılır.</p>
+          </div>
+          <span className="runtime-badge"><i /> ARDUINO ESP32 CORE 3.x</span>
+        </div>
+
+        <div className="firmware-layout">
+          <div className="capability-pane">
+            <div className="subsection-heading">
+              <div><span>04</span><h3>Hazır donanım şablonları</h3></div>
+              <small>{Object.values(firmwareConfig.features).filter(Boolean).length} etkin</small>
+            </div>
+
+            <div className="feature-grid">
+              {FEATURE_DEFINITIONS.map((feature) => {
+                const enabled = firmwareConfig.features[feature.id];
+                return (
+                  <article key={feature.id} className={`feature-card${enabled ? " is-enabled" : ""}`}>
+                    <button
+                      type="button"
+                      className="feature-toggle"
+                      aria-pressed={enabled}
+                      onClick={() => toggleFeature(feature.id)}
+                    >
+                      <span><strong>{feature.label}</strong><small>{feature.description}</small></span>
+                      <i aria-hidden="true">{enabled ? "✓" : "+"}</i>
+                    </button>
+
+                    {enabled && (
+                      <div className="feature-fields">
+                        {feature.pins.map((field) => (
+                          <label key={field.key}>
+                            <span>{field.label}</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={39}
+                              inputMode="numeric"
+                              aria-label={`${feature.label} ${field.label} pini`}
+                              value={firmwareConfig.pins[field.key]}
+                              onChange={(event) => updatePin(field.key, Number(event.target.value))}
+                            />
+                          </label>
+                        ))}
+                        {feature.id === "temperature" && (
+                          <label className="sensor-select">
+                            <span>SENSÖR</span>
+                            <select
+                              value={firmwareConfig.sensorType}
+                              onChange={(event) =>
+                                updateFirmwareConfig((current) => ({
+                                  ...current,
+                                  sensorType: event.target.value as SensorType,
+                                }))
+                              }
+                            >
+                              <option value="lm35">LM35 · analog</option>
+                              <option value="dht22">DHT22</option>
+                              <option value="ds18b20">DS18B20</option>
+                            </select>
+                          </label>
+                        )}
+                        {feature.id === "motor" && (
+                          <p className="feature-warning"><b>!</b> Motor GPIO&apos;ya doğrudan bağlanmaz. Uygun H-köprü/sürücü ve ayrı güç katı gerekir.</p>
+                        )}
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+
+            <div className="custom-builder">
+              <div className="subsection-heading">
+                <div><span>+</span><h3>Özel I/O ve sürücü hook&apos;ları</h3></div>
+                <button type="button" onClick={addCustomChannel}>Özel kanal ekle</button>
+              </div>
+              <p className="custom-intro">Hazır listede olmayan röle kartı, özel sensör, UART/I²C aygıtı veya ileride ekleyeceğiniz donanım için tip, API yolu ve bağlama noktası oluşturur.</p>
+              <div className="custom-list">
+                {firmwareConfig.customChannels.map((channel) => (
+                  <div className="custom-row" key={channel.id}>
+                    <label>
+                      <span>AD</span>
+                      <input value={channel.name} onChange={(event) => updateCustomChannel(channel.id, { name: event.target.value })} />
+                    </label>
+                    <label>
+                      <span>API YOLU</span>
+                      <input className="mono-input" value={channel.endpoint} spellCheck={false} onChange={(event) => updateCustomChannel(channel.id, { endpoint: event.target.value })} />
+                    </label>
+                    <label className="custom-method">
+                      <span>METOT</span>
+                      <select value={channel.method} onChange={(event) => updateCustomChannel(channel.id, { method: event.target.value as DiscoveredEndpoint["method"] })}>
+                        <option value="GET">GET</option>
+                        <option value="POST">POST</option>
+                        <option value="PUT">PUT</option>
+                        <option value="PATCH">PATCH</option>
+                        <option value="DELETE">DELETE</option>
+                      </select>
+                    </label>
+                    <label>
+                      <span>TÜR</span>
+                      <select value={channel.kind} onChange={(event) => updateCustomChannel(channel.id, { kind: event.target.value as CustomChannelKind })}>
+                        <option value="digital-output">Dijital çıkış</option>
+                        <option value="pwm-output">PWM çıkışı</option>
+                        <option value="digital-input">Dijital giriş</option>
+                        <option value="analog-input">Analog giriş</option>
+                        <option value="custom-hook">Özel sürücü hook&apos;u</option>
+                      </select>
+                    </label>
+                    {channel.kind !== "custom-hook" ? (
+                      <label className="custom-pin">
+                        <span>GPIO</span>
+                        <input type="number" min={0} max={39} value={channel.pin} onChange={(event) => updateCustomChannel(channel.id, { pin: Number(event.target.value) })} />
+                      </label>
+                    ) : (
+                      <div className="hook-label"><span>BAĞLANTI</span><strong>Kod hook&apos;u</strong></div>
+                    )}
+                    <button
+                      type="button"
+                      className="remove-custom"
+                      aria-label={`${channel.name} özel kanalını kaldır`}
+                      onClick={() =>
+                        updateFirmwareConfig((current) => ({
+                          ...current,
+                          customChannels: current.customChannels.filter((item) => item.id !== channel.id),
+                        }))
+                      }
+                    >×</button>
+                  </div>
+                ))}
+                {!firmwareConfig.customChannels.length && (
+                  <div className="custom-empty"><span>◇</span><p><strong>Özel kanal yok</strong>Hazır şablonlar dışındaki cihazlar için ekleyin.</p></div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <aside className="api-pane" aria-label="API eşleşmeleri ve firmware tanıları">
+            <div className="subsection-heading">
+              <div><span>05</span><h3>API sözleşmesi</h3></div>
+              <small>{discoveredEndpoints.length} çağrı bulundu</small>
+            </div>
+
+            <div className="route-summary">
+              <div><strong>{firmwareRoutes.length}</strong><span>ÜRETİLEN ROTA</span></div>
+              <div className={unresolvedEndpoints.length ? "has-warning" : ""}><strong>{unresolvedEndpoints.length}</strong><span>EŞLEŞMEYEN</span></div>
+            </div>
+
+            <ul className="route-list">
+              {firmwareRoutes.map((route, routeIndex) => {
+                const usedByPage = discoveredEndpoints.some(
+                  (candidate) => candidate.method === route.method && candidate.path === route.path,
+                );
+                return (
+                  <li key={`${route.method}-${route.path}-${routeIndex}`}>
+                    <b className={`method-${route.method.toLowerCase()}`}>{route.method}</b>
+                    <code>{route.path}</code>
+                    <span>{usedByPage ? "HTML ile eşleşti" : "Firmware hazır"}</span>
+                    <i aria-label={usedByPage ? "Eşleşti" : "Hazır"}>{usedByPage ? "✓" : "○"}</i>
+                  </li>
+                );
+              })}
+              {unresolvedEndpoints.map((route) => (
+                <li className="is-unresolved" key={`unresolved-${route.method}-${route.path}`}>
+                  <b>{route.method}</b><code>{route.path}</code><span>Donanıma bağlanmadı</span>
+                  <button type="button" className="map-route" onClick={() => mapDiscoveredEndpoint(route)}>Eşle +</button>
+                </li>
+              ))}
+            </ul>
+
+            <div className={`diagnostic-card${firmwareErrors.length ? " has-errors" : ""}`}>
+              <span className="diagnostic-icon" aria-hidden="true">{firmwareErrors.length ? "!" : "✓"}</span>
+              <div>
+                <strong>{firmwareErrors.length ? "Yapılandırmayı düzeltin" : "Pin ve rota kontrolü geçti"}</strong>
+                {firmwareErrors.length ? (
+                  <ul>{firmwareErrors.map((error) => <li key={error}>{error}</li>)}</ul>
+                ) : (
+                  <p>Etkin pinlerde çakışma ve API yolu tekrarı bulunamadı.</p>
+                )}
+              </div>
+            </div>
+
+            {target !== "arduino" && (
+              <div className="target-limitation"><b>Bu hedef WebFS-only</b><p>Tam donanım firmware üretimi şu anda Arduino ESP32 Core 3.x hedefinde etkin. Diğer hedeflerde C byte dizileri üretilir ve platform adaptörü ayrıca gerekir.</p></div>
+            )}
+
+            <div className="honesty-card">
+              <span aria-hidden="true">↳</span>
+              <p><strong>Sistem neyi bilemez?</strong> HTML dosyası sensör modelini, motor sürücüsünü veya kablolamayı güvenli biçimde söylemez. Hazır şablonu seçin; bilinmeyen aygıtta özel hook oluşturup aygıta özgü sürücüyü bağlayın.</p>
+            </div>
+          </aside>
+        </div>
+      </section>
+
       <section className="output-section" id="integration">
         <div className="output-heading">
           <div>
-            <p className="kicker"><span>GENERATED OUTPUT</span> / READY FOR FIRMWARE</p>
-            <h2>Derlenebilir çıktı</h2>
+            <p className="kicker"><span>GENERATED OUTPUT</span> / WEB + API + FIRMWARE</p>
+            <h2>Tam firmware paketi</h2>
           </div>
-          <button type="button" className="download-package" onClick={() => downloadBlob("webfs-package.zip", createZip(generated), "application/zip")} disabled={dirty}>
+          <button type="button" className="download-package" onClick={() => downloadBlob("webfs-firmware-package.zip", createZip(generated), "application/zip")} disabled={dirty}>
             <span aria-hidden="true">↓</span> Paketi indir <small>.ZIP</small>
           </button>
         </div>
@@ -696,16 +1178,16 @@ export default function Home() {
           <pre aria-label={`${activeFile?.name ?? "Üretilen dosya"} kod önizlemesi`}><code>{activeFile?.content}</code></pre>
         </div>
         <div className="integration-strip">
-          <div><span className="strip-number">01</span><p><strong>Dosyaları projene ekle</strong><small>webfs_generated.c + .h</small></p></div>
+          <div><span className="strip-number">01</span><p><strong>Paketi Arduino&apos;da aç</strong><small>firmware_arduino_esp32.ino</small></p></div>
           <i>→</i>
-          <div><span className="strip-number">02</span><p><strong>HTTP sunucuna bağla</strong><small>webfs_find(request_path)</small></p></div>
+          <div><span className="strip-number">02</span><p><strong>Wi-Fi ve pinleri doğrula</strong><small>API sözleşmesini kontrol et</small></p></div>
           <i>→</i>
-          <div><span className="strip-number">03</span><p><strong>Firmware&apos;i derle</strong><small>Flash&apos;tan doğrudan sun</small></p></div>
+          <div><span className="strip-number">03</span><p><strong>Firmware&apos;i derle ve yükle</strong><small>WebFS + cihaz API&apos;si birlikte</small></p></div>
         </div>
       </section>
 
       <footer>
-        <span>WEBFS STUDIO · EMBEDDED WEB FILE SYSTEM GENERATOR</span>
+        <span>WEBFS STUDIO · WEB-TO-FIRMWARE GENERATOR</span>
         <span>UTF-8 & BINARY SAFE <i /> TARAYICI İÇİNDE ÇALIŞIR</span>
       </footer>
     </main>
