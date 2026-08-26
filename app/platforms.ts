@@ -128,7 +128,7 @@ export const PLATFORM_PROFILES: Readonly<
     notes: [
       "Kart, MCU, linker bölümü, netif ve lwIP HTTP sunucusu mevcut CubeMX projesinden sağlanmalıdır.",
       "STM32Cube GPIO'ları tek bir sayısal aralık yerine port ve pin çiftiyle tanımlandığından otomatik pin doğrulaması kapalıdır.",
-      "Çıktı, WebFS tabloları ile entegrasyon hook'ları üretir; başlangıç ve ağ yaşam döngüsü uygulamaya aittir.",
+      "Çıktı, lwIP-native fsdata.c, SSI/CGI kayıtları, lwipopts ayarları ve kart/HAL hook'ları üretir; ağ yaşam döngüsü mevcut CubeMX projesiyle birleştirilir.",
     ],
   },
   "esp-idf": {

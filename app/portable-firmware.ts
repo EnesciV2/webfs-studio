@@ -740,11 +740,14 @@ ${sourceHooks.join("\n\n") || "DEVICE_WEAK int device_project_init(void) { retur
         `  { "${cString(route.method)}", "${cString(route.path)}", ${route.mapped ? "1" : "0"} },`,
     )
     .join("\n");
+  const webfsInclude = target === "stm32cube-lwip"
+    ? '#include "webfs_lwip.h"'
+    : '#include "webfs_generated.h"';
   const adapter = `/* ${targetLabel} HTTP integration scaffold
  *
- * 1. Register /api routes before the static WebFS fallback.
+ * ${target === "stm32cube-lwip" ? "1. Call webfs_lwip_start() after MX_LWIP_Init(); lwIP serves generated fsdata.c." : "1. Register /api routes before the static WebFS fallback."}
  * 2. Bound request bodies to 512 bytes.
- * 3. Call webfs_find(path) for static assets.
+ * ${target === "stm32cube-lwip" ? "3. Call webfs_lwip_poll() from the bare-metal loop when board polling is used." : "3. Call webfs_find(path) for static assets."}
  * 4. Wire the generated device_* hooks to the selected board drivers.
  *
  * ${
@@ -756,7 +759,7 @@ ${sourceHooks.join("\n\n") || "DEVICE_WEAK int device_project_init(void) { retur
  }
  */
 #include "device_portable_hal.h"
-#include "webfs_generated.h"
+${webfsInclude}
 
 typedef struct {
   const char *method;

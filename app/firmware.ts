@@ -702,7 +702,7 @@ derlenip donanımda doğrulanmadan build-doğrulanmış firmware sayılmaz.
 
 ## Kullanım
 
-1. webfs_generated.c ve webfs_generated.h dosyalarını Arduino projesine ekleyin.
+1. ${target === "stm32cube-lwip" ? "fsdata.c, webfs_lwip.c/.h ve webfs_board.c/.h dosyalarını STM32Cube projesine ekleyin; fsdata.c dosyasını ayrı translation unit olarak derlemeyin." : "webfs_generated.c ve webfs_generated.h dosyalarını hedef projesine ekleyin."}
 2. ${entryFile} dosyasını hedef projenize ekleyin.
 3. Kartın ağ, pinmux, clock ve bellek ayarlarını doğrulayın.
 4. Aşağıdaki framework/kütüphaneleri kurup hedef kartta derleyin.

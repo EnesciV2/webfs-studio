@@ -18,19 +18,26 @@ import {
   PLATFORM_PROFILES,
   type FirmwareTarget,
 } from "./platforms";
-
-type WebAsset = {
-  id: string;
-  path: string;
-  mime: string;
-  bytes: Uint8Array;
-};
+import { generateLwipProjectFiles } from "./lwip-fsdata";
+import {
+  findEntryPath,
+  hasBlockingImportDiagnostic,
+  importEmbeddedProject,
+  inspectWebAssets,
+  mergeWebAssets,
+  projectImportSummary,
+  reconcileImportedProject,
+  type ImportedProject,
+  type ImportSourceFile,
+  type WebAsset,
+} from "./project-import";
 
 type GeneratorOptions = {
   target: FirmwareTarget;
   prefix: string;
   bytesPerLine: number;
   nullTerminate: boolean;
+  entryPath?: string;
 };
 
 type GeneratedFile = {
@@ -135,7 +142,7 @@ function primaryFirmwareFile(target: FirmwareTarget) {
     "arduino-esp32": "firmware_arduino_esp32.ino",
     "arduino-mega-w5500": "firmware_arduino_mega_w5500.ino",
     "stm32duino-w5500": "firmware_stm32duino_w5500.ino",
-    "stm32cube-lwip": "device_portable_hal.h",
+    "stm32cube-lwip": "fsdata.c",
     "esp-idf": "device_portable_hal.h",
     "generic-hal": "device_portable_hal.h",
   }[target];
@@ -232,8 +239,12 @@ function validateFirmwareConfig(
 }
 
 const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: false });
 const MAX_PROJECT_FILES = 200;
-const MAX_PROJECT_BYTES = 10 * 1024 * 1024;
+const MAX_PROJECT_BYTES = 2 * 1024 * 1024;
+const MAX_SOURCE_FILES = 2000;
+const MAX_SOURCE_BYTES = 50 * 1024 * 1024;
+const CODE_PREVIEW_LIMIT = 200_000;
 
 const demoHtml = `<!doctype html>
 <html lang="tr">
@@ -273,48 +284,102 @@ function createDemoAssets(): WebAsset[] {
   ];
 }
 
-function normalizePath(input: string) {
-  const cleaned = input.replaceAll("\\", "/").replace(/^\.\//, "");
-  const segments = cleaned.split("/").filter((segment) => segment && segment !== ".");
-  const hasControlCharacter = (segment: string) => Array.from(segment).some((character) => {
-    const code = character.charCodeAt(0);
-    return code < 0x20 || code === 0x7f;
-  });
-  if (segments.some((segment) => segment === ".." || hasControlCharacter(segment))) {
-    throw new Error("Güvenli olmayan dosya yolu kullanılamaz.");
+function assetDataUrl(asset: WebAsset) {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < asset.bytes.length; offset += chunkSize) {
+    binary += String.fromCharCode(...asset.bytes.subarray(offset, offset + chunkSize));
   }
-  return `/${segments.map((segment) => encodeURIComponent(segment)).join("/")}`;
+  const mime = /^[\x20-\x7e]+$/.test(asset.mime) && !/[\r\n]/.test(asset.mime)
+    ? asset.mime
+    : "application/octet-stream";
+  return `data:${mime};base64,${btoa(binary)}`;
 }
 
-function mimeFor(path: string) {
-  const extension = path.split(".").pop()?.toLowerCase() ?? "";
-  const types: Record<string, string> = {
-    html: "text/html; charset=utf-8",
-    htm: "text/html; charset=utf-8",
-    css: "text/css; charset=utf-8",
-    js: "text/javascript; charset=utf-8",
-    mjs: "text/javascript; charset=utf-8",
-    json: "application/json; charset=utf-8",
-    svg: "image/svg+xml",
-    png: "image/png",
-    jpg: "image/jpeg",
-    jpeg: "image/jpeg",
-    gif: "image/gif",
-    webp: "image/webp",
-    ico: "image/x-icon",
-    woff: "font/woff",
-    woff2: "font/woff2",
-    txt: "text/plain; charset=utf-8",
-    xml: "application/xml; charset=utf-8",
-    wasm: "application/wasm",
+function resolvePreviewAsset(reference: string, basePath: string, assetsByPath: Map<string, WebAsset>) {
+  if (!reference || reference.startsWith("#") || /^(?:data|blob|javascript|mailto|tel):/i.test(reference)) {
+    return undefined;
+  }
+  try {
+    const resolved = new URL(reference, new URL(basePath, "https://webfs-preview.local/"));
+    if (resolved.origin !== "https://webfs-preview.local") return undefined;
+    return assetsByPath.get(resolved.pathname);
+  } catch {
+    return undefined;
+  }
+}
+
+function htmlAttribute(tag: string, name: string) {
+  const pattern = new RegExp(`\\b${name}\\s*=\\s*(?:(["'])(.*?)\\1|([^\\s>]+))`, "i");
+  const match = pattern.exec(tag);
+  return match?.[2] ?? match?.[3] ?? "";
+}
+
+function inlinePreviewCss(asset: WebAsset, assetsByPath: Map<string, WebAsset>) {
+  return decoder.decode(asset.bytes).replace(
+    /url\(\s*(?:(["'])(.*?)\1|([^\s)]+))\s*\)/gi,
+    (original, _quote: string | undefined, quoted: string | undefined, unquoted: string | undefined) => {
+      const nested = resolvePreviewAsset(quoted ?? unquoted ?? "", asset.path, assetsByPath);
+      return nested ? `url("${assetDataUrl(nested)}")` : original;
+    },
+  );
+}
+
+function createSandboxedLegacyPreview(asset: WebAsset | undefined, assets: WebAsset[]) {
+  if (!asset || !asset.mime.startsWith("text/html")) return null;
+  const ssiFallbacks: Record<string, string> = {
+    count: "0",
+    green: "KAPALI",
+    blue: "KAPALI",
+    red: "KAPALI",
   };
-  return types[extension] ?? "application/octet-stream";
-}
-
-function safeMime(fileType: string, path: string) {
-  return fileType && /^[\x20-\x7e]+$/.test(fileType) && !/["\\]/.test(fileType)
-    ? fileType
-    : mimeFor(path);
+  const assetsByPath = new Map(assets.map((candidate) => [candidate.path, candidate]));
+  let source = decoder.decode(asset.bytes);
+  source = source.replace(/<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, "");
+  source = source.replace(/<base\b[^>]*>/gi, "");
+  source = source.replace(
+    /<!--\s*#([a-zA-Z0-9_.-]{1,64})\s*-->|\/\*\s*#([a-zA-Z0-9_.-]{1,64})\s*\*\//g,
+    (_, htmlTag: string | undefined, blockTag: string | undefined) => {
+      const tag = htmlTag ?? blockTag ?? "";
+      return ssiFallbacks[tag.toLowerCase()] ?? `[${tag}]`;
+    },
+  );
+  source = source.replace(/<link\b[^>]*>/gi, (tag) => {
+    if (!/\bstylesheet\b/i.test(htmlAttribute(tag, "rel"))) return tag;
+    const stylesheet = resolvePreviewAsset(htmlAttribute(tag, "href"), asset.path, assetsByPath);
+    if (!stylesheet || !stylesheet.mime.startsWith("text/css")) return "";
+    return `<style>${inlinePreviewCss(stylesheet, assetsByPath).replace(/<\/style/gi, "<\\/style")}</style>`;
+  });
+  source = source.replace(
+    /\b(src|poster|href)\s*=\s*(["'])([^"']+)\2/gi,
+    (original, attribute: string, quote: string, reference: string) => {
+      const nested = resolvePreviewAsset(reference, asset.path, assetsByPath);
+      if (!nested || (attribute.toLowerCase() === "href" && nested.mime.startsWith("text/html"))) return original;
+      return `${attribute}=${quote}${assetDataUrl(nested)}${quote}`;
+    },
+  );
+  source = source.replace(
+    /\b(src|poster|href)\s*=\s*([^\s"'`=<>]+)/gi,
+    (original, attribute: string, reference: string) => {
+      const nested = resolvePreviewAsset(reference, asset.path, assetsByPath);
+      if (!nested || (attribute.toLowerCase() === "href" && nested.mime.startsWith("text/html"))) return original;
+      return `${attribute}="${assetDataUrl(nested)}"`;
+    },
+  );
+  source = source.replace(
+    /\b(href|action|formaction)\s*=\s*(["'])([^"']*)\2/gi,
+    (_, attribute: string, quote: string, url: string) =>
+      `${attribute}=${quote}#webfs-preview${quote}${attribute.toLowerCase() === "href" ? ` title=${quote}${url.replace(/"/g, "&quot;")}${quote}` : ""}`,
+  );
+  source = source.replace(
+    /\b(href|action|formaction)\s*=\s*([^\s"'`=<>]+)/gi,
+    (_, attribute: string, url: string) =>
+      `${attribute}="#webfs-preview"${attribute.toLowerCase() === "href" ? ` title="${url.replace(/"/g, "&quot;")}"` : ""}`,
+  );
+  const policy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' data:; img-src data:; font-src data:; media-src data:; form-action 'none'">`;
+  return /<head(?:\s[^>]*)?>/i.test(source)
+    ? source.replace(/<head(?:\s[^>]*)?>/i, (head) => `${head}${policy}`)
+    : `${policy}${source}`;
 }
 
 function sanitizeIdentifier(value: string) {
@@ -358,6 +423,7 @@ function bytesToC(bytes: Uint8Array, bytesPerLine: number, appendNull: boolean) 
 
 function generateWebFs(assets: WebAsset[], options: GeneratorOptions): GeneratedFile[] {
   const prefix = sanitizeIdentifier(options.prefix || "webfs").slice(0, 12);
+  const rootEntryPath = options.entryPath ?? findEntryPath(assets) ?? "/index.html";
   const guard = `${prefix.toUpperCase()}_GENERATED_H`;
   const profile = getPlatformProfile(options.target);
   const symbols = assets.map((asset, index) => ({
@@ -450,7 +516,7 @@ const ${prefix}_file_t *${prefix}_find(const char *path) {
   const char *normalized = (path == NULL || path[0] == '\\0' ||
                             (path[0] == '/' && (path[1] == '\\0' ||
                              path[1] == '?' || path[1] == '#')))
-                               ? "/index.html"
+                               ? "${escapeCString(rootEntryPath)}"
                                : path;
 
   for (index = 0; index < ${prefix}_file_count; index++) {
@@ -493,14 +559,12 @@ function formatBytes(value: number) {
   return `${(value / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function uniquePath(path: string, existing: Set<string>) {
-  if (!existing.has(path.toLowerCase())) return path;
-  const dot = path.lastIndexOf(".");
-  const base = dot > path.lastIndexOf("/") ? path.slice(0, dot) : path;
-  const extension = dot > path.lastIndexOf("/") ? path.slice(dot) : "";
-  let suffix = 2;
-  while (existing.has(`${base}-${suffix}${extension}`.toLowerCase())) suffix += 1;
-  return `${base}-${suffix}${extension}`;
+function countLines(value: string) {
+  let lines = 1;
+  for (let index = 0; index < value.length; index += 1) {
+    if (value.charCodeAt(index) === 10) lines += 1;
+  }
+  return lines;
 }
 
 function crc32(bytes: Uint8Array) {
@@ -622,24 +686,66 @@ export default function Home() {
   const [ledOn, setLedOn] = useState(false);
   const [buttonCount, setButtonCount] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
+  const [isImporting, setIsImporting] = useState(false);
   const [usingStarterDemo, setUsingStarterDemo] = useState(true);
+  const [importedProject, setImportedProject] = useState<ImportedProject | null>(null);
   const [dirty, setDirty] = useState(false);
   const [notice, setNotice] = useState("LED + Buton çoklu kart örneği hazır");
   const [copied, setCopied] = useState(false);
   const [pastedHtml, setPastedHtml] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const importInFlightRef = useRef(false);
 
   const totalBytes = useMemo(() => assets.reduce((sum, asset) => sum + asset.bytes.length, 0), [assets]);
   const selectedAsset = assets.find((asset) => asset.id === selectedId) ?? assets[0];
   const activeFile = generated.find((file) => file.name === activeOutput) ?? generated[0];
-  const hasIndex = assets.some((asset) => asset.path === "/index.html");
+  const activePreviewIsTruncated = (activeFile?.content.length ?? 0) > CODE_PREVIEW_LIMIT;
+  const activePreviewContent = activePreviewIsTruncated
+    ? `${activeFile!.content.slice(0, CODE_PREVIEW_LIMIT)}\n\n/* Önizleme burada kısaltıldı. İndirilen dosya eksiksizdir. */`
+    : activeFile?.content;
+  const activeFileLineCount = useMemo(() => countLines(activeFile?.content ?? ""), [activeFile]);
+  const entryPath = useMemo(() => findEntryPath(assets), [assets]);
+  const hasEntry = entryPath !== null;
+  const entryAsset = useMemo(
+    () => assets.find((asset) => asset.path === entryPath),
+    [assets, entryPath],
+  );
+  const assetInspection = useMemo(() => inspectWebAssets(assets), [assets]);
+  const isLwipProject =
+    importedProject?.dialect === "lwip-httpd-ssi-cgi" ||
+    assetInspection.ssiBindings.length > 0 ||
+    assetInspection.cgiActions.length > 0;
+  const legacyPreview = useMemo(
+    () => isLwipProject ? createSandboxedLegacyPreview(entryAsset, assets) : null,
+    [assets, entryAsset, isLwipProject],
+  );
   const targetProfile = getPlatformProfile(target);
   const discoveredEndpoints = useMemo(() => discoverApiEndpoints(assets), [assets]);
   const firmwareRoutes = useMemo(() => configuredRoutes(firmwareConfig), [firmwareConfig]);
   const firmwareErrors = useMemo(
     () => validateFirmwareConfig(firmwareConfig, target, totalBytes),
     [firmwareConfig, target, totalBytes],
+  );
+  const projectErrors = useMemo(() => {
+    const errors: string[] = [];
+    const importErrors = importedProject?.diagnostics.filter(
+      (diagnostic) => diagnostic.severity === "error",
+    ) ?? [];
+    if (!entryPath && !importErrors.some((diagnostic) => diagnostic.code === "missing-entry")) {
+      errors.push("Kök giriş dosyası bulunamadı (index.html veya index.shtml).");
+    }
+    if (hasBlockingImportDiagnostic(importedProject)) {
+      errors.push(...importErrors.map((diagnostic) => diagnostic.message));
+    }
+    if (isLwipProject && target !== "stm32cube-lwip") {
+      errors.push("SSI/CGI kullanan bu proje için STM32Cube + lwIP hedefini seçin.");
+    }
+    return [...new Set(errors)];
+  }, [entryPath, importedProject, isLwipProject, target]);
+  const buildErrors = useMemo(
+    () => [...firmwareErrors, ...projectErrors],
+    [firmwareErrors, projectErrors],
   );
   const configuredRouteKeys = useMemo(
     () => new Set(firmwareRoutes.map((route) => `${route.method}:${route.path}`)),
@@ -653,81 +759,147 @@ export default function Home() {
     [configuredRouteKeys, discoveredEndpoints],
   );
 
-  const updateAssets = (next: WebAsset[], message: string) => {
+  const updateAssets = (
+    next: WebAsset[],
+    message: string,
+    nextProject?: ImportedProject | null,
+  ) => {
     setAssets(next);
+    if (nextProject !== undefined) {
+      setImportedProject(nextProject);
+    } else {
+      setImportedProject((current) => {
+        if (!current) return null;
+        return reconcileImportedProject(current, next);
+      });
+    }
     setUsingStarterDemo(false);
     setDirty(true);
     setNotice(message);
     if (!next.some((asset) => asset.id === selectedId)) setSelectedId(next[0]?.id ?? "");
   };
 
-  const addFiles = async (incoming: File[]) => {
+  const addFiles = async (incoming: File[], mode: "files" | "folder") => {
     if (!incoming.length) return;
-    const baseAssets = usingStarterDemo ? [] : assets;
-    if (baseAssets.length + incoming.length > MAX_PROJECT_FILES) {
-      setNotice(`En fazla ${MAX_PROJECT_FILES} dosyalık proje yüklenebilir`);
+    if (importInFlightRef.current) {
+      setNotice("Önce devam eden içe aktarma işleminin tamamlanmasını bekleyin");
       return;
     }
-    const incomingBytes = incoming.reduce((sum, file) => sum + file.size, 0);
-    const baseBytes = baseAssets.reduce((sum, asset) => sum + asset.bytes.length, 0);
-    if (baseBytes + incomingBytes > MAX_PROJECT_BYTES) {
-      setNotice(`Proje boyutu ${formatBytes(MAX_PROJECT_BYTES)} sınırını aşıyor`);
-      return;
-    }
-    const rawPaths = incoming.map((file) => file.webkitRelativePath || file.name);
-    const firstParts = rawPaths.map((path) => path.replaceAll("\\", "/").split("/")[0]);
-    const commonRoot = firstParts.every((part) => part === firstParts[0]) && rawPaths.every((path) => path.includes("/"));
-    const existing = new Set(baseAssets.map((asset) => asset.path.toLowerCase()));
-    let renamed = 0;
-    const nextAssets: WebAsset[] = [];
-    for (let index = 0; index < incoming.length; index += 1) {
-      const file = incoming[index];
-      try {
-        const raw = commonRoot ? rawPaths[index].split("/").slice(1).join("/") : rawPaths[index];
-        const normalized = normalizePath(raw);
-        const path = uniquePath(normalized, existing);
-        if (path !== normalized) renamed += 1;
-        existing.add(path.toLowerCase());
-        nextAssets.push({
-          id: `${path}-${file.size}-${file.lastModified}-${index}`,
-          path,
-          mime: safeMime(file.type, path),
+    importInFlightRef.current = true;
+    setIsImporting(true);
+    try {
+      if (incoming.length > MAX_SOURCE_FILES) {
+        setNotice(`Bir seçimde en fazla ${MAX_SOURCE_FILES} kaynak dosya incelenebilir`);
+        return;
+      }
+      const incomingBytes = incoming.reduce((sum, file) => sum + file.size, 0);
+      if (incomingBytes > MAX_SOURCE_BYTES) {
+        setNotice(`Seçilen kaynaklar ${formatBytes(MAX_SOURCE_BYTES)} inceleme sınırını aşıyor`);
+        return;
+      }
+
+      const sourceFiles: ImportSourceFile[] = [];
+      for (const file of incoming) {
+        sourceFiles.push({
+          relativePath: file.webkitRelativePath || file.name,
+          name: file.name,
+          type: file.type,
+          size: file.size,
+          lastModified: file.lastModified,
           bytes: new Uint8Array(await file.arrayBuffer()),
         });
-      } catch {
-        setNotice(`${file.name} güvenli olmayan yolu nedeniyle atlandı`);
       }
+      const imported = importEmbeddedProject(sourceFiles, { requireEntry: mode === "folder" });
+      if (!imported.assets.length) {
+        setNotice(imported.diagnostics[0]?.message ?? "İçe aktarılabilecek web dosyası bulunamadı");
+        return;
+      }
+
+      const replaceProject = mode === "folder" || usingStarterDemo;
+      const { assets: combinedAssets, replaced } = mergeWebAssets(
+        assets,
+        imported.assets,
+        replaceProject,
+      );
+      if (combinedAssets.length > MAX_PROJECT_FILES) {
+        setNotice(`Web paketi en fazla ${MAX_PROJECT_FILES} dosya içerebilir`);
+        return;
+      }
+      const combinedBytes = combinedAssets.reduce((sum, asset) => sum + asset.bytes.length, 0);
+      if (combinedBytes > MAX_PROJECT_BYTES) {
+        setNotice(`Web paketi ${formatBytes(MAX_PROJECT_BYTES)} sınırını aşıyor`);
+        return;
+      }
+
+      const baseProject = importedProject && !replaceProject
+        ? {
+            ...importedProject,
+            excludedPaths: [...new Set([...importedProject.excludedPaths, ...imported.excludedPaths])],
+          }
+        : imported;
+      const combinedProject = mode === "folder"
+        ? { ...imported, assets: combinedAssets }
+        : reconcileImportedProject(baseProject, combinedAssets);
+
+      if (combinedProject.dialect === "lwip-httpd-ssi-cgi") {
+        if (target !== "stm32cube-lwip") {
+          setFirmwareConfig(createDefaultFirmwareConfig("stm32cube-lwip"));
+        }
+        setTarget("stm32cube-lwip");
+      }
+
+      updateAssets(
+        combinedAssets,
+        `${projectImportSummary(combinedProject)}${replaced ? ` · ${replaced} dosya güncellendi` : ""}`,
+        combinedProject,
+      );
+      setSelectedId(imported.assets[0].id);
+    } catch (error) {
+      setNotice(`İçe aktarma tamamlanamadı: ${error instanceof Error ? error.message : "dosya okunamadı"}`);
+    } finally {
+      importInFlightRef.current = false;
+      setIsImporting(false);
     }
-    if (!nextAssets.length) return;
-    updateAssets([...baseAssets, ...nextAssets], `${nextAssets.length} dosya ${usingStarterDemo ? "örneğin yerine yüklendi" : "eklendi"}${renamed ? ` · ${renamed} çakışma yeniden adlandırıldı` : ""}`);
-    setSelectedId(nextAssets[0].id);
   };
 
   const onFileChange = (event: ChangeEvent<HTMLInputElement>) => {
-    void addFiles(Array.from(event.target.files ?? []));
+    const mode = event.currentTarget === folderInputRef.current ? "folder" : "files";
+    void addFiles(Array.from(event.target.files ?? []), mode);
     event.target.value = "";
   };
 
   const onDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setIsDragging(false);
-    void addFiles(Array.from(event.dataTransfer.files));
+    void addFiles(Array.from(event.dataTransfer.files), "files");
   };
 
   const handleGenerate = () => {
-    if (!assets.length || firmwareErrors.length) return;
-    const webFiles = generateWebFs(assets, { target, prefix, bytesPerLine, nullTerminate });
-    const firmwareFiles = generateFirmwareFiles(
-      firmwareConfig,
-      discoveredEndpoints,
-      prefix,
-      target,
-    );
+    if (!assets.length || buildErrors.length || !entryPath) return;
+    const webFiles = target === "stm32cube-lwip"
+      ? generateLwipProjectFiles({
+          assets,
+          entryPath,
+          ssiBindings: assetInspection.ssiBindings,
+          cgiActions: assetInspection.cgiActions,
+          boardPreset: assetInspection.detectedBoard,
+        })
+      : generateWebFs(assets, { target, prefix, bytesPerLine, nullTerminate, entryPath });
+    const firmwareFiles = isLwipProject
+      ? []
+      : generateFirmwareFiles(
+          firmwareConfig,
+          discoveredEndpoints,
+          prefix,
+          target,
+        );
     const next = [...webFiles, ...firmwareFiles];
     setGenerated(next);
     setDirty(false);
     setNotice(
-      `${targetProfile.label}: ${assets.length} web varlığı + ${firmwareRoutes.length} API rotası · ${SUPPORT_LABELS[targetProfile.firmwareSupport]}`,
+      isLwipProject
+        ? `${targetProfile.label}: ${assets.length} web varlığı · ${assetInspection.ssiBindings.length} SSI · ${assetInspection.cgiActions.length} CGI`
+        : `${targetProfile.label}: ${assets.length} web varlığı + ${firmwareRoutes.length} API rotası · ${SUPPORT_LABELS[targetProfile.firmwareSupport]}`,
     );
     setActiveOutput(primaryFirmwareFile(target));
   };
@@ -735,6 +907,7 @@ export default function Home() {
   const loadDemo = () => {
     const demo = createDemoAssets();
     setAssets(demo);
+    setImportedProject(null);
     setSelectedId("demo-index");
     setUsingStarterDemo(true);
     setFirmwareConfig(createDefaultFirmwareConfig("arduino-esp32"));
@@ -857,7 +1030,7 @@ export default function Home() {
       mime: "text/html; charset=utf-8",
       bytes,
     };
-    updateAssets([htmlAsset, ...baseAssets], "Yapıştırılan HTML /index.html olarak hazırlandı");
+    updateAssets([htmlAsset, ...baseAssets], "Yapıştırılan HTML /index.html olarak hazırlandı", null);
     setSelectedId(htmlAsset.id);
     setPastedHtml("");
   };
@@ -905,19 +1078,47 @@ export default function Home() {
             <strong>Dosyaları buraya bırak</strong>
             <p>veya web projenizi doğrudan seçin</p>
             <div className="upload-actions">
-              <button type="button" onClick={() => folderInputRef.current?.click()}>Klasör seç</button>
-              <button type="button" className="quiet-button" onClick={() => fileInputRef.current?.click()}>Dosya ekle</button>
+              <button type="button" disabled={isImporting} onClick={() => folderInputRef.current?.click()}>{isImporting ? "İçe aktarılıyor…" : "Klasör seç"}</button>
+              <button type="button" disabled={isImporting} className="quiet-button" onClick={() => fileInputRef.current?.click()}>Dosya ekle</button>
             </div>
-            <input ref={fileInputRef} type="file" multiple hidden onChange={onFileChange} />
+            <input ref={fileInputRef} type="file" multiple hidden disabled={isImporting} onChange={onFileChange} />
             <input
               ref={folderInputRef}
               type="file"
               multiple
               hidden
+              disabled={isImporting}
               onChange={onFileChange}
               {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
             />
           </div>
+
+          {importedProject && (
+            <div className={`import-report${hasBlockingImportDiagnostic(importedProject) ? " has-errors" : ""}`}>
+              <div>
+                <span>{importedProject.dialect === "lwip-httpd-ssi-cgi" ? "lwIP HTTPD" : "WEB PROJESİ"}</span>
+                <strong>{projectImportSummary({
+                  ...importedProject,
+                  assets,
+                  entryPath,
+                  ssiBindings: assetInspection.ssiBindings,
+                  cgiActions: assetInspection.cgiActions,
+                })}</strong>
+              </div>
+              <p>
+                Giriş: <code>{entryPath ?? "bulunamadı"}</code>
+                {importedProject.webRoot ? <> · Kaynak kök: <code>{importedProject.webRoot}/</code></> : null}
+                {assetInspection.detectedBoard === "nucleo-f756zg" ? " · NUCLEO-F756ZG kart portu hazır" : ""}
+              </p>
+              {importedProject.diagnostics.some((diagnostic) => diagnostic.severity !== "info") && (
+                <ul>
+                  {importedProject.diagnostics
+                    .filter((diagnostic) => diagnostic.severity !== "info")
+                    .map((diagnostic) => <li key={`${diagnostic.code}-${diagnostic.message}`}>{diagnostic.message}</li>)}
+                </ul>
+              )}
+            </div>
+          )}
 
           <details className="code-paste">
             <summary>HTML kodu yapıştır <span aria-hidden="true">+</span></summary>
@@ -930,13 +1131,13 @@ export default function Home() {
                 placeholder="<!doctype html>…"
                 onChange={(event) => setPastedHtml(event.target.value)}
               />
-              <button type="button" onClick={importPastedHtml}>/index.html olarak kullan</button>
+              <button type="button" disabled={isImporting} onClick={importPastedHtml}>/index.html olarak kullan</button>
             </div>
           </details>
 
           <div className="asset-list-heading">
             <span>PAKET İÇERİĞİ</span>
-            <button type="button" onClick={loadDemo}>Örneği yükle</button>
+            <button type="button" disabled={isImporting} onClick={loadDemo}>Örneği yükle</button>
           </div>
           <div className="asset-list" role="list">
             {assets.map((asset) => (
@@ -958,6 +1159,7 @@ export default function Home() {
                 <button
                   type="button"
                   className="remove-asset"
+                  disabled={isImporting}
                   aria-label={`${asset.path} dosyasını kaldır`}
                   onClick={() => updateAssets(assets.filter((item) => item.id !== asset.id), `${asset.path} kaldırıldı`)}
                 >×</button>
@@ -971,10 +1173,25 @@ export default function Home() {
         <section className="preview-panel panel">
           <div className="panel-heading">
             <div><span className="step-label">02</span><h2>Cihaz önizlemesi</h2></div>
-            <span className="live-badge"><i /> SİMÜLASYON</span>
+            <span className="live-badge"><i /> {isLwipProject ? "KAYNAK ÖNİZLEME" : "SİMÜLASYON"}</span>
           </div>
 
-          <div className="device-stage">
+          <div className={`device-stage${isLwipProject ? " is-legacy" : ""}`}>
+            {isLwipProject && legacyPreview ? (
+              <>
+                <div className="legacy-preview-shell">
+                  <div className="browser-bar"><i /><i /><i /><span>{entryPath}</span><b>lwIP</b></div>
+                  <iframe
+                    className="legacy-preview-frame"
+                    title="İçe aktarılan lwIP web sayfası önizlemesi"
+                    sandbox=""
+                    srcDoc={legacyPreview}
+                  />
+                </div>
+                <p className="preview-hint"><span>GÜVENLİ ÖNİZLEME</span> SSI alanları örnek değerlerle gösterilir; CGI bağlantıları cihaz bağlı olmadığı için etkisizdir.</p>
+              </>
+            ) : (
+              <>
             <div className="device-browser">
               <div className="browser-bar"><i /><i /><i /><span>192.168.4.1</span><b>↻</b></div>
               <div className="device-screen">
@@ -998,6 +1215,8 @@ export default function Home() {
               </div>
             </div>
             <p className="preview-hint"><span>İPUCU</span> Bu alan gerçek cihaz API&apos;si bağlanana kadar davranışı simüle eder.</p>
+              </>
+            )}
           </div>
         </section>
 
@@ -1037,6 +1256,7 @@ export default function Home() {
             {targetProfile.maxPin === null ? <small>Pin eşlemesi hedef HAL/BSP projesinde yapılır.</small> : <button type="button" onClick={applyTargetPinDefaults}>Önerilen pinleri uygula</button>}
           </div>
 
+          {target !== "stm32cube-lwip" ? <>
           <div className="field-group">
             <label className="text-label" htmlFor="prefix">SEMBOL ÖNEKİ</label>
             <div className="code-input"><span>const</span><input id="prefix" value={prefix} maxLength={12} spellCheck={false} onChange={(event) => { setPrefix(event.target.value); markDirty(); }} /><b>_*</b></div>
@@ -1046,10 +1266,11 @@ export default function Home() {
             <label><span>SATIR BAŞINA BYTE</span><select value={bytesPerLine} onChange={(event) => { setBytesPerLine(Number(event.target.value)); markDirty(); }}><option value={8}>8</option><option value={12}>12</option><option value={16}>16</option><option value={20}>20</option></select></label>
             <div className="switch-setting"><span>NULL SONLANDIR</span><button type="button" role="switch" aria-label="C dizilerini null byte ile sonlandır" aria-checked={nullTerminate} className={nullTerminate ? "is-on" : ""} onClick={() => { setNullTerminate((value) => !value); markDirty(); }}><i /></button></div>
           </div>
+          </> : <p className="hex-explainer"><strong>lwIP biçimi:</strong> Sembol adları, satır düzeni ve gerekli sonlandırmalar uyumlu <code>fsdata.c</code> için otomatik ve deterministik oluşturulur.</p>}
 
-          <div className={`validation-box${hasIndex && !firmwareErrors.length ? " is-valid" : " is-warning"}`}>
-            <i aria-hidden="true">{hasIndex && !firmwareErrors.length ? "✓" : "!"}</i>
-            <div><strong>{!hasIndex ? "index.html bulunamadı" : firmwareErrors.length ? `${firmwareErrors.length} hedef ayarı düzeltilmeli` : "Paket doğrulandı"}</strong><span>{!hasIndex ? "Kök rota otomatik çalışmayacak" : firmwareErrors.length ? "Aşağıdaki pin ve bellek tanılarını kontrol edin" : `${assets.length} varlık · ${targetProfile.label}`}</span></div>
+          <div className={`validation-box${hasEntry && !buildErrors.length ? " is-valid" : " is-warning"}`}>
+            <i aria-hidden="true">{hasEntry && !buildErrors.length ? "✓" : "!"}</i>
+            <div><strong>{!hasEntry ? "Giriş sayfası bulunamadı" : buildErrors.length ? `${buildErrors.length} ayar düzeltilmeli` : "Paket doğrulandı"}</strong><span>{!hasEntry ? "index.html veya index.shtml ekleyin" : buildErrors.length ? "Aşağıdaki tanıları kontrol edin" : `${assets.length} varlık · ${entryPath} · ${targetProfile.label}`}</span></div>
           </div>
 
           <p className="hex-explainer"><strong>HEX nedir?</strong> Çıktı C içindeki hexadecimal byte dizisidir; doğrudan Intel HEX firmware dosyası değildir.</p>
@@ -1059,8 +1280,8 @@ export default function Home() {
             <div><span>Flash tahmini</span><strong>{formatBytes(totalBytes + assets.length * 48)}</strong></div>
           </div>
 
-          <button className="generate-button" type="button" disabled={!assets.length || firmwareErrors.length > 0} onClick={handleGenerate}>
-            <span aria-hidden="true">⌁</span>{targetProfile.firmwareSupport.includes("scaffold") ? "WebFS + HAL iskeleti üret" : "WebFS + kaynak firmware üret"}<i aria-hidden="true">→</i>
+          <button className="generate-button" type="button" disabled={!assets.length || buildErrors.length > 0} onClick={handleGenerate}>
+            <span aria-hidden="true">⌁</span>{isLwipProject ? "lwIP fsdata + SSI/CGI üret" : targetProfile.firmwareSupport.includes("scaffold") ? "WebFS + HAL iskeleti üret" : "WebFS + kaynak firmware üret"}<i aria-hidden="true">→</i>
           </button>
           <p className={`build-notice${dirty ? " is-dirty" : ""}`} aria-live="polite"><i /> {notice}</p>
         </aside>
@@ -1071,7 +1292,7 @@ export default function Home() {
           <div>
             <p className="kicker"><span>HARDWARE LAYER</span> / DECLARATIVE FIRMWARE</p>
             <h2 id="firmware-title">Donanım &amp; API&apos;yi tanımla</h2>
-            <p>Hazır donanımları seçin, GPIO pinlerini belirleyin. Yüklediğiniz sayfadaki sabit <code>fetch(&apos;/api/...&apos;)</code> çağrıları otomatik bulunur ve seçtiğiniz işlemlerle karşılaştırılır.</p>
+              <p>{isLwipProject ? <>Yüklenen lwIP sayfasındaki SSI etiketleri ve CGI komutları ayrıştırıldı; kart, pin ve komut sözleşmesi tam eşleşirse hazır HAL portu, aksi durumda GPIO sürmeyen güvenli hook&apos;lar üretilir.</> : <>Hazır donanımları seçin, GPIO pinlerini belirleyin. Yüklediğiniz sayfadaki sabit <code>fetch(&apos;/api/...&apos;)</code> çağrıları otomatik bulunur ve seçtiğiniz işlemlerle karşılaştırılır.</>}</p>
           </div>
           <div className="runtime-badges">
             <span className="runtime-badge"><i /> {targetProfile.label} · {targetProfile.framework}</span>
@@ -1083,10 +1304,31 @@ export default function Home() {
         <div className="firmware-layout">
           <div className="capability-pane">
             <div className="subsection-heading">
-              <div><span>04</span><h3>Hazır donanım şablonları</h3></div>
-              <small>{Object.values(firmwareConfig.features).filter(Boolean).length} etkin</small>
+              <div><span>04</span><h3>{isLwipProject ? "Algılanan lwIP donanım portu" : "Hazır donanım şablonları"}</h3></div>
+              <small>{isLwipProject ? (assetInspection.detectedBoard ? "kart eşleşti" : "güvenli hook") : `${Object.values(firmwareConfig.features).filter(Boolean).length} etkin`}</small>
             </div>
 
+            {isLwipProject ? (
+              <div className="legacy-binding-card">
+                <span className="legacy-chip">SSI + CGI</span>
+                <h4>{assetInspection.detectedBoard === "nucleo-f756zg" ? "NUCLEO-F756ZG · STM32F756xx" : "Genel STM32 HAL portu"}</h4>
+                <p>{assetInspection.detectedBoard === "nucleo-f756zg" ? "Kaynak içindeki kart ve pin etiketleri doğrultusunda üç LED, fiziksel buton sayacı ve 30 ms debounce kodu üretilecek." : "Kart modeli kaynakta kesinleşmediği için çıktı hiçbir GPIO'yu kendiliğinden sürmez; webfs_board hook'ları hedef projede uygulanır."}</p>
+                {assetInspection.detectedBoard === "nucleo-f756zg" && (
+                  <div className="legacy-pin-grid">
+                    <span><b>LD1</b> PB0 · yeşil</span>
+                    <span><b>LD2</b> PB7 · mavi</span>
+                    <span><b>LD3</b> PB14 · kırmızı</span>
+                    <span><b>B1</b> PC13 · sayaç</span>
+                  </div>
+                )}
+                <ul>
+                  <li><code>webfs_lwip_start()</code> HTTPD ve dinamik handler&apos;ları başlatır.</li>
+                  <li><code>webfs_lwip_poll()</code> bare-metal döngüde buton ve debounce işlemini yürütür.</li>
+                  <li>Yanlış MCU tanımında kart portu GPIO sürmek yerine derlemeyi durdurur.</li>
+                </ul>
+              </div>
+            ) : (
+              <>
             <div className="feature-grid">
               {FEATURE_DEFINITIONS.map((feature) => {
                 const enabled = firmwareConfig.features[feature.id];
@@ -1217,14 +1459,33 @@ export default function Home() {
                 )}
               </div>
             </div>
+              </>
+            )}
           </div>
 
           <aside className="api-pane" aria-label="API eşleşmeleri ve firmware tanıları">
             <div className="subsection-heading">
-              <div><span>05</span><h3>API sözleşmesi</h3></div>
-              <small>{discoveredEndpoints.length} çağrı bulundu</small>
+              <div><span>05</span><h3>{isLwipProject ? "SSI / CGI sözleşmesi" : "API sözleşmesi"}</h3></div>
+              <small>{isLwipProject ? `${assetInspection.ssiBindings.length + assetInspection.cgiActions.length} bağlantı bulundu` : `${discoveredEndpoints.length} çağrı bulundu`}</small>
             </div>
 
+            {isLwipProject ? (
+              <>
+                <div className="route-summary">
+                  <div><strong>{assetInspection.ssiBindings.length}</strong><span>SSI ETİKETİ</span></div>
+                  <div><strong>{assetInspection.cgiActions.length}</strong><span>CGI EYLEMİ</span></div>
+                </div>
+                <ul className="route-list legacy-route-list">
+                  {assetInspection.ssiBindings.map((binding) => (
+                    <li key={`ssi-${binding.tag}`}><b>SSI</b><code>{binding.tag}</code><span>{binding.assetPath}</span><i aria-label="Algılandı">✓</i></li>
+                  ))}
+                  {assetInspection.cgiActions.map((action) => (
+                    <li key={`cgi-${action.path}-${action.parameter}-${action.value}`}><b>CGI</b><code>{action.path}?{action.parameter}={action.value}</code><span>Komut handler&apos;ına bağlandı</span><i aria-label="Algılandı">✓</i></li>
+                  ))}
+                </ul>
+              </>
+            ) : (
+              <>
             <div className="route-summary">
               <div><strong>{firmwareRoutes.length}</strong><span>ÜRETİLEN ROTA</span></div>
               <div className={unresolvedEndpoints.length ? "has-warning" : ""}><strong>{unresolvedEndpoints.length}</strong><span>EŞLEŞMEYEN</span></div>
@@ -1251,15 +1512,17 @@ export default function Home() {
                 </li>
               ))}
             </ul>
+              </>
+            )}
 
-            <div className={`diagnostic-card${firmwareErrors.length ? " has-errors" : ""}`}>
-              <span className="diagnostic-icon" aria-hidden="true">{firmwareErrors.length ? "!" : "✓"}</span>
+            <div className={`diagnostic-card${buildErrors.length ? " has-errors" : ""}`}>
+              <span className="diagnostic-icon" aria-hidden="true">{buildErrors.length ? "!" : "✓"}</span>
               <div>
-                <strong>{firmwareErrors.length ? "Yapılandırmayı düzeltin" : targetProfile.maxPin === null ? "API kontrolü geçti · pinler HAL'e bırakıldı" : "Pin ve rota kontrolü geçti"}</strong>
-                {firmwareErrors.length ? (
-                  <ul>{firmwareErrors.map((error) => <li key={error}>{error}</li>)}</ul>
+                <strong>{buildErrors.length ? "Yapılandırmayı düzeltin" : isLwipProject ? "Web kökü, SSI, CGI ve kart portu doğrulandı" : targetProfile.maxPin === null ? "API kontrolü geçti · pinler HAL'e bırakıldı" : "Pin ve rota kontrolü geçti"}</strong>
+                {buildErrors.length ? (
+                  <ul>{buildErrors.map((error) => <li key={error}>{error}</li>)}</ul>
                 ) : (
-                  <p>{targetProfile.maxPin === null ? "Kart-özel port/pin eşlemesi hedef projedeki HAL uygulamasında tamamlanacak." : "Etkin pinlerde çakışma, ayrılmış ağ pini ve API yolu tekrarı bulunamadı."}</p>
+                  <p>{isLwipProject ? `${entryPath} kök sayfası, ${assetInspection.ssiBindings.length} SSI etiketi ve ${assetInspection.cgiActions.length} CGI komutu üretime hazır.` : targetProfile.maxPin === null ? "Kart-özel port/pin eşlemesi hedef projedeki HAL uygulamasında tamamlanacak." : "Etkin pinlerde çakışma, ayrılmış ağ pini ve API yolu tekrarı bulunamadı."}</p>
                 )}
               </div>
             </div>
@@ -1268,7 +1531,7 @@ export default function Home() {
 
             <div className="honesty-card">
               <span aria-hidden="true">↳</span>
-              <p><strong>Sistem neyi bilemez?</strong> HTML dosyası sensör modelini, motor sürücüsünü veya kablolamayı güvenli biçimde söylemez. Hazır şablonu seçin; bilinmeyen aygıtta özel hook oluşturup aygıta özgü sürücüyü bağlayın.</p>
+              <p><strong>{isLwipProject ? "Güvenli üretim sınırı" : "Sistem neyi bilemez?"}</strong> {isLwipProject ? "Kart modeli ve pinler kaynakta açıkça bulunursa doğrulanmış preset kullanılır. Belirsiz donanımda sistem GPIO tahmini yapmaz ve güvenli HAL hook'u üretir." : "HTML dosyası sensör modelini, motor sürücüsünü veya kablolamayı güvenli biçimde söylemez. Hazır şablonu seçin; bilinmeyen aygıtta özel hook oluşturup aygıta özgü sürücüyü bağlayın."}</p>
             </div>
           </aside>
         </div>
@@ -1292,12 +1555,12 @@ export default function Home() {
               ))}
             </div>
             <div className="code-actions">
-              <span>{activeFile ? activeFile.content.split("\n").length : 0} satır</span>
+              <span>{activeFile ? activeFileLineCount : 0} satır{activePreviewIsTruncated ? " · önizleme kısaltıldı" : ""}</span>
               <button type="button" disabled={dirty} onClick={copyOutput}>{copied ? "Kopyalandı ✓" : "Kopyala"}</button>
               <button type="button" disabled={dirty} onClick={() => activeFile && downloadBlob(activeFile.name, activeFile.content, "text/plain;charset=utf-8")}>İndir ↓</button>
             </div>
           </div>
-          <pre aria-label={`${activeFile?.name ?? "Üretilen dosya"} kod önizlemesi`}><code>{activeFile?.content}</code></pre>
+          <pre aria-label={`${activeFile?.name ?? "Üretilen dosya"} kod önizlemesi`}><code>{activePreviewContent}</code></pre>
         </div>
         <div className="integration-strip">
           <div><span className="strip-number">01</span><p><strong>Paketi hedef projeye ekle</strong><small>{primaryFirmwareFile(target)}</small></p></div>
