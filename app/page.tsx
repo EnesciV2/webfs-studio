@@ -31,6 +31,10 @@ import {
   type ImportSourceFile,
   type WebAsset,
 } from "./project-import";
+import {
+  recommendFirmwareTarget,
+  type TargetRecommendation,
+} from "./target-recommendation";
 
 type GeneratorOptions = {
   target: FirmwareTarget;
@@ -46,6 +50,7 @@ type GeneratedFile = {
 };
 
 type PinKey = keyof FirmwareConfig["pins"];
+type TargetSelectionMode = "automatic" | "manual";
 
 const FEATURE_DEFINITIONS: Array<{
   id: HardwareFeature;
@@ -137,18 +142,7 @@ const NETWORK_LABELS = {
   "hal-provided": "Kullanıcı ağ HAL'i",
 } as const;
 
-function primaryFirmwareFile(target: FirmwareTarget) {
-  return {
-    "arduino-esp32": "firmware_arduino_esp32.ino",
-    "arduino-mega-w5500": "firmware_arduino_mega_w5500.ino",
-    "stm32duino-w5500": "firmware_stm32duino_w5500.ino",
-    "stm32cube-lwip": "fsdata.c",
-    "esp-idf": "device_portable_hal.h",
-    "generic-hal": "device_portable_hal.h",
-  }[target];
-}
-
-function createDefaultFirmwareConfig(target: FirmwareTarget = "arduino-esp32"): FirmwareConfig {
+function createDefaultFirmwareConfig(target: FirmwareTarget): FirmwareConfig {
   return {
     features: { ...DEFAULT_FIRMWARE_CONFIG.features },
     pins: { ...TARGET_DEFAULT_PINS[target] },
@@ -239,12 +233,10 @@ function validateFirmwareConfig(
 }
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: false });
 const MAX_PROJECT_FILES = 200;
 const MAX_PROJECT_BYTES = 2 * 1024 * 1024;
 const MAX_SOURCE_FILES = 2000;
 const MAX_SOURCE_BYTES = 50 * 1024 * 1024;
-const CODE_PREVIEW_LIMIT = 200_000;
 
 const demoHtml = `<!doctype html>
 <html lang="tr">
@@ -284,103 +276,13 @@ function createDemoAssets(): WebAsset[] {
   ];
 }
 
-function assetDataUrl(asset: WebAsset) {
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let offset = 0; offset < asset.bytes.length; offset += chunkSize) {
-    binary += String.fromCharCode(...asset.bytes.subarray(offset, offset + chunkSize));
-  }
-  const mime = /^[\x20-\x7e]+$/.test(asset.mime) && !/[\r\n]/.test(asset.mime)
-    ? asset.mime
-    : "application/octet-stream";
-  return `data:${mime};base64,${btoa(binary)}`;
-}
-
-function resolvePreviewAsset(reference: string, basePath: string, assetsByPath: Map<string, WebAsset>) {
-  if (!reference || reference.startsWith("#") || /^(?:data|blob|javascript|mailto|tel):/i.test(reference)) {
-    return undefined;
-  }
-  try {
-    const resolved = new URL(reference, new URL(basePath, "https://webfs-preview.local/"));
-    if (resolved.origin !== "https://webfs-preview.local") return undefined;
-    return assetsByPath.get(resolved.pathname);
-  } catch {
-    return undefined;
-  }
-}
-
-function htmlAttribute(tag: string, name: string) {
-  const pattern = new RegExp(`\\b${name}\\s*=\\s*(?:(["'])(.*?)\\1|([^\\s>]+))`, "i");
-  const match = pattern.exec(tag);
-  return match?.[2] ?? match?.[3] ?? "";
-}
-
-function inlinePreviewCss(asset: WebAsset, assetsByPath: Map<string, WebAsset>) {
-  return decoder.decode(asset.bytes).replace(
-    /url\(\s*(?:(["'])(.*?)\1|([^\s)]+))\s*\)/gi,
-    (original, _quote: string | undefined, quoted: string | undefined, unquoted: string | undefined) => {
-      const nested = resolvePreviewAsset(quoted ?? unquoted ?? "", asset.path, assetsByPath);
-      return nested ? `url("${assetDataUrl(nested)}")` : original;
-    },
-  );
-}
-
-function createSandboxedLegacyPreview(asset: WebAsset | undefined, assets: WebAsset[]) {
-  if (!asset || !asset.mime.startsWith("text/html")) return null;
-  const ssiFallbacks: Record<string, string> = {
-    count: "0",
-    green: "KAPALI",
-    blue: "KAPALI",
-    red: "KAPALI",
-  };
-  const assetsByPath = new Map(assets.map((candidate) => [candidate.path, candidate]));
-  let source = decoder.decode(asset.bytes);
-  source = source.replace(/<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, "");
-  source = source.replace(/<base\b[^>]*>/gi, "");
-  source = source.replace(
-    /<!--\s*#([a-zA-Z0-9_.-]{1,64})\s*-->|\/\*\s*#([a-zA-Z0-9_.-]{1,64})\s*\*\//g,
-    (_, htmlTag: string | undefined, blockTag: string | undefined) => {
-      const tag = htmlTag ?? blockTag ?? "";
-      return ssiFallbacks[tag.toLowerCase()] ?? `[${tag}]`;
-    },
-  );
-  source = source.replace(/<link\b[^>]*>/gi, (tag) => {
-    if (!/\bstylesheet\b/i.test(htmlAttribute(tag, "rel"))) return tag;
-    const stylesheet = resolvePreviewAsset(htmlAttribute(tag, "href"), asset.path, assetsByPath);
-    if (!stylesheet || !stylesheet.mime.startsWith("text/css")) return "";
-    return `<style>${inlinePreviewCss(stylesheet, assetsByPath).replace(/<\/style/gi, "<\\/style")}</style>`;
-  });
-  source = source.replace(
-    /\b(src|poster|href)\s*=\s*(["'])([^"']+)\2/gi,
-    (original, attribute: string, quote: string, reference: string) => {
-      const nested = resolvePreviewAsset(reference, asset.path, assetsByPath);
-      if (!nested || (attribute.toLowerCase() === "href" && nested.mime.startsWith("text/html"))) return original;
-      return `${attribute}=${quote}${assetDataUrl(nested)}${quote}`;
-    },
-  );
-  source = source.replace(
-    /\b(src|poster|href)\s*=\s*([^\s"'`=<>]+)/gi,
-    (original, attribute: string, reference: string) => {
-      const nested = resolvePreviewAsset(reference, asset.path, assetsByPath);
-      if (!nested || (attribute.toLowerCase() === "href" && nested.mime.startsWith("text/html"))) return original;
-      return `${attribute}="${assetDataUrl(nested)}"`;
-    },
-  );
-  source = source.replace(
-    /\b(href|action|formaction)\s*=\s*(["'])([^"']*)\2/gi,
-    (_, attribute: string, quote: string, url: string) =>
-      `${attribute}=${quote}#webfs-preview${quote}${attribute.toLowerCase() === "href" ? ` title=${quote}${url.replace(/"/g, "&quot;")}${quote}` : ""}`,
-  );
-  source = source.replace(
-    /\b(href|action|formaction)\s*=\s*([^\s"'`=<>]+)/gi,
-    (_, attribute: string, url: string) =>
-      `${attribute}="#webfs-preview"${attribute.toLowerCase() === "href" ? ` title="${url.replace(/"/g, "&quot;")}"` : ""}`,
-  );
-  const policy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' data:; img-src data:; font-src data:; media-src data:; form-action 'none'">`;
-  return /<head(?:\s[^>]*)?>/i.test(source)
-    ? source.replace(/<head(?:\s[^>]*)?>/i, (head) => `${head}${policy}`)
-    : `${policy}${source}`;
-}
+const STARTER_TARGET_RECOMMENDATION = recommendFirmwareTarget({ assets: createDemoAssets() });
+const INITIAL_GENERATOR_OPTIONS: GeneratorOptions = {
+  target: STARTER_TARGET_RECOMMENDATION.target,
+  prefix: "webfs",
+  bytesPerLine: 12,
+  nullTerminate: false,
+};
 
 function sanitizeIdentifier(value: string) {
   const normalized = value
@@ -559,14 +461,6 @@ function formatBytes(value: number) {
   return `${(value / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function countLines(value: string) {
-  let lines = 1;
-  for (let index = 0; index < value.length; index += 1) {
-    if (value.charCodeAt(index) === 10) lines += 1;
-  }
-  return lines;
-}
-
 function crc32(bytes: Uint8Array) {
   let crc = 0xffffffff;
   for (const byte of bytes) {
@@ -657,69 +551,45 @@ function downloadBlob(name: string, body: BlobPart, type: string) {
 }
 
 export default function Home() {
-  const initialOptions: GeneratorOptions = {
-    target: "arduino-esp32",
-    prefix: "webfs",
-    bytesPerLine: 12,
-    nullTerminate: false,
-  };
   const [assets, setAssets] = useState<WebAsset[]>(createDemoAssets);
-  const [selectedId, setSelectedId] = useState("demo-index");
-  const [target, setTarget] = useState<FirmwareTarget>(initialOptions.target);
-  const [prefix, setPrefix] = useState(initialOptions.prefix);
-  const [bytesPerLine, setBytesPerLine] = useState(initialOptions.bytesPerLine);
-  const [nullTerminate, setNullTerminate] = useState(initialOptions.nullTerminate);
-  const [firmwareConfig, setFirmwareConfig] = useState<FirmwareConfig>(createDefaultFirmwareConfig);
+  const [target, setTarget] = useState<FirmwareTarget>(INITIAL_GENERATOR_OPTIONS.target);
+  const [targetSelectionMode, setTargetSelectionMode] = useState<TargetSelectionMode>("automatic");
+  const [targetRecommendation, setTargetRecommendation] = useState<TargetRecommendation>(STARTER_TARGET_RECOMMENDATION);
+  const [prefix, setPrefix] = useState(INITIAL_GENERATOR_OPTIONS.prefix);
+  const [bytesPerLine, setBytesPerLine] = useState(INITIAL_GENERATOR_OPTIONS.bytesPerLine);
+  const [nullTerminate, setNullTerminate] = useState(INITIAL_GENERATOR_OPTIONS.nullTerminate);
+  const [firmwareConfig, setFirmwareConfig] = useState<FirmwareConfig>(() => createDefaultFirmwareConfig(INITIAL_GENERATOR_OPTIONS.target));
   const [generated, setGenerated] = useState<GeneratedFile[]>(() => {
     const demo = createDemoAssets();
     return [
-      ...generateWebFs(demo, initialOptions),
+      ...generateWebFs(demo, INITIAL_GENERATOR_OPTIONS),
       ...generateFirmwareFiles(
-        createDefaultFirmwareConfig(),
+        createDefaultFirmwareConfig(INITIAL_GENERATOR_OPTIONS.target),
         discoverApiEndpoints(demo),
-        initialOptions.prefix,
-        initialOptions.target,
+        INITIAL_GENERATOR_OPTIONS.prefix,
+        INITIAL_GENERATOR_OPTIONS.target,
       ),
     ];
   });
-  const [activeOutput, setActiveOutput] = useState("firmware_arduino_esp32.ino");
-  const [ledOn, setLedOn] = useState(false);
-  const [buttonCount, setButtonCount] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
   const [usingStarterDemo, setUsingStarterDemo] = useState(true);
   const [importedProject, setImportedProject] = useState<ImportedProject | null>(null);
   const [dirty, setDirty] = useState(false);
   const [notice, setNotice] = useState("LED + Buton çoklu kart örneği hazır");
-  const [copied, setCopied] = useState(false);
   const [pastedHtml, setPastedHtml] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const importInFlightRef = useRef(false);
 
   const totalBytes = useMemo(() => assets.reduce((sum, asset) => sum + asset.bytes.length, 0), [assets]);
-  const selectedAsset = assets.find((asset) => asset.id === selectedId) ?? assets[0];
-  const activeFile = generated.find((file) => file.name === activeOutput) ?? generated[0];
-  const activePreviewIsTruncated = (activeFile?.content.length ?? 0) > CODE_PREVIEW_LIMIT;
-  const activePreviewContent = activePreviewIsTruncated
-    ? `${activeFile!.content.slice(0, CODE_PREVIEW_LIMIT)}\n\n/* Önizleme burada kısaltıldı. İndirilen dosya eksiksizdir. */`
-    : activeFile?.content;
-  const activeFileLineCount = useMemo(() => countLines(activeFile?.content ?? ""), [activeFile]);
   const entryPath = useMemo(() => findEntryPath(assets), [assets]);
   const hasEntry = entryPath !== null;
-  const entryAsset = useMemo(
-    () => assets.find((asset) => asset.path === entryPath),
-    [assets, entryPath],
-  );
   const assetInspection = useMemo(() => inspectWebAssets(assets), [assets]);
   const isLwipProject =
     importedProject?.dialect === "lwip-httpd-ssi-cgi" ||
     assetInspection.ssiBindings.length > 0 ||
     assetInspection.cgiActions.length > 0;
-  const legacyPreview = useMemo(
-    () => isLwipProject ? createSandboxedLegacyPreview(entryAsset, assets) : null,
-    [assets, entryAsset, isLwipProject],
-  );
   const targetProfile = getPlatformProfile(target);
   const discoveredEndpoints = useMemo(() => discoverApiEndpoints(assets), [assets]);
   const firmwareRoutes = useMemo(() => configuredRoutes(firmwareConfig), [firmwareConfig]);
@@ -759,24 +629,48 @@ export default function Home() {
     [configuredRouteKeys, discoveredEndpoints],
   );
 
+  const applyTargetProfile = (nextTarget: FirmwareTarget) => {
+    if (target === nextTarget) return;
+    setTarget(nextTarget);
+    setFirmwareConfig((current) => ({
+      ...current,
+      pins: { ...TARGET_DEFAULT_PINS[nextTarget] },
+    }));
+  };
+
+  const applyTargetRecommendation = (nextRecommendation: TargetRecommendation) => {
+    setTargetRecommendation(nextRecommendation);
+    if (targetSelectionMode === "automatic") {
+      applyTargetProfile(nextRecommendation.target);
+    }
+  };
+
   const updateAssets = (
     next: WebAsset[],
     message: string,
     nextProject?: ImportedProject | null,
+    nextRecommendation?: TargetRecommendation,
   ) => {
     setAssets(next);
-    if (nextProject !== undefined) {
-      setImportedProject(nextProject);
-    } else {
-      setImportedProject((current) => {
-        if (!current) return null;
-        return reconcileImportedProject(current, next);
-      });
-    }
+    const resolvedProject = nextProject !== undefined
+      ? nextProject
+      : importedProject
+        ? reconcileImportedProject(importedProject, next)
+        : null;
+    setImportedProject(resolvedProject);
     setUsingStarterDemo(false);
     setDirty(true);
     setNotice(message);
-    if (!next.some((asset) => asset.id === selectedId)) setSelectedId(next[0]?.id ?? "");
+    const detectedRecommendation = nextRecommendation ?? recommendFirmwareTarget({
+      assets: next,
+      project: resolvedProject,
+    });
+    const resolvedRecommendation = !nextRecommendation &&
+      detectedRecommendation.source === "fallback" &&
+      targetRecommendation.source === "source-files"
+        ? targetRecommendation
+        : detectedRecommendation;
+    applyTargetRecommendation(resolvedRecommendation);
   };
 
   const addFiles = async (incoming: File[], mode: "files" | "folder") => {
@@ -840,20 +734,21 @@ export default function Home() {
       const combinedProject = mode === "folder"
         ? { ...imported, assets: combinedAssets }
         : reconcileImportedProject(baseProject, combinedAssets);
-
-      if (combinedProject.dialect === "lwip-httpd-ssi-cgi") {
-        if (target !== "stm32cube-lwip") {
-          setFirmwareConfig(createDefaultFirmwareConfig("stm32cube-lwip"));
-        }
-        setTarget("stm32cube-lwip");
-      }
+      const detectedRecommendation = recommendFirmwareTarget({
+        assets: combinedAssets,
+        project: combinedProject,
+        sourceFiles,
+      });
+      const recommendation = !replaceProject && detectedRecommendation.source === "fallback"
+        ? targetRecommendation
+        : detectedRecommendation;
 
       updateAssets(
         combinedAssets,
         `${projectImportSummary(combinedProject)}${replaced ? ` · ${replaced} dosya güncellendi` : ""}`,
         combinedProject,
+        recommendation,
       );
-      setSelectedId(imported.assets[0].id);
     } catch (error) {
       setNotice(`İçe aktarma tamamlanamadı: ${error instanceof Error ? error.message : "dosya okunamadı"}`);
     } finally {
@@ -901,28 +796,17 @@ export default function Home() {
         ? `${targetProfile.label}: ${assets.length} web varlığı · ${assetInspection.ssiBindings.length} SSI · ${assetInspection.cgiActions.length} CGI`
         : `${targetProfile.label}: ${assets.length} web varlığı + ${firmwareRoutes.length} API rotası · ${SUPPORT_LABELS[targetProfile.firmwareSupport]}`,
     );
-    setActiveOutput(primaryFirmwareFile(target));
   };
 
   const loadDemo = () => {
     const demo = createDemoAssets();
+    const recommendation = recommendFirmwareTarget({ assets: demo });
     setAssets(demo);
     setImportedProject(null);
-    setSelectedId("demo-index");
     setUsingStarterDemo(true);
-    setFirmwareConfig(createDefaultFirmwareConfig("arduino-esp32"));
-    setTarget("arduino-esp32");
-    setLedOn(false);
-    setButtonCount(0);
+    applyTargetRecommendation(recommendation);
     setDirty(true);
     setNotice("LED + Buton çoklu kart örneği yeniden yüklendi");
-  };
-
-  const copyOutput = async () => {
-    if (!activeFile) return;
-    await navigator.clipboard.writeText(activeFile.content);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1400);
   };
 
   const markDirty = () => {
@@ -937,10 +821,23 @@ export default function Home() {
   };
 
   const selectTarget = (nextTarget: FirmwareTarget) => {
-    setTarget(nextTarget);
+    applyTargetProfile(nextTarget);
     setDirty(true);
     const profile = getPlatformProfile(nextTarget);
     setNotice(`${profile.label} seçildi · pinleri ve ağ gereksinimini doğrulayın`);
+  };
+
+  const selectTargetMode = (nextMode: TargetSelectionMode) => {
+    if (nextMode === targetSelectionMode) return;
+    setTargetSelectionMode(nextMode);
+    if (nextMode === "automatic") {
+      const targetChanged = target !== targetRecommendation.target;
+      applyTargetProfile(targetRecommendation.target);
+      setNotice(`${getPlatformProfile(targetRecommendation.target).label} otomatik seçildi`);
+      if (targetChanged) setDirty(true);
+    } else {
+      setNotice("Hedef kartı kendiniz seçebilirsiniz");
+    }
   };
 
   const applyTargetPinDefaults = () => {
@@ -1025,13 +922,18 @@ export default function Home() {
       ? []
       : assets.filter((asset) => asset.path.toLowerCase() !== "/index.html");
     const htmlAsset: WebAsset = {
-      id: `pasted-index-${Date.now().toString(36)}`,
+      id: "pasted-index",
       path: "/index.html",
       mime: "text/html; charset=utf-8",
       bytes,
     };
-    updateAssets([htmlAsset, ...baseAssets], "Yapıştırılan HTML /index.html olarak hazırlandı", null);
-    setSelectedId(htmlAsset.id);
+    const nextAssets = [htmlAsset, ...baseAssets];
+    updateAssets(
+      nextAssets,
+      "Yapıştırılan HTML /index.html olarak hazırlandı",
+      null,
+      recommendFirmwareTarget({ assets: nextAssets }),
+    );
     setPastedHtml("");
   };
 
@@ -1040,23 +942,23 @@ export default function Home() {
       <header className="topbar">
         <a className="brand" href="#top" aria-label="WebFS Studio ana sayfa">
           <span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>
-          <span>WEBFS <b>STUDIO</b></span>
+          <span>WebFS <b>Studio</b></span>
         </a>
         <div className="topbar-meta">
           <span className="privacy-note"><i /> Dosyalar cihazınızdan çıkmaz</span>
-          <a href="#firmware">Donanım &amp; API <span aria-hidden="true">↓</span></a>
+          <a href="#firmware">Gelişmiş ayarlar <span aria-hidden="true">↓</span></a>
         </div>
       </header>
 
       <section className="intro" id="top">
         <div>
-          <p className="kicker"><span>FULL-STACK EMBEDDED</span> / WEBFS + DEVICE API</p>
-          <h1>Web arayüzünü<br /><em>donanıma bağla.</em></h1>
+          <p className="kicker"><span>YEREL DÖNÜŞTÜRME</span></p>
+          <h1>Web dosyalarınız.<br /><em>Kartınıza hazır.</em></h1>
         </div>
         <div className="intro-copy">
-          <p>HTML, CSS ve JavaScript dosyalarını C byte dizilerine dönüştür; ESP32, Arduino, STM32 ve diğer kartlar için ağ, donanım API&apos;si ve hedefe özel firmware kaynağını birlikte üret.</p>
+          <p>HTML, CSS ve JavaScript dosyalarınızı seçin. WebFS Studio kartınıza uygun C kaynak paketini yerel olarak hazırlasın.</p>
           <div className="flow-line" aria-label="İşlem akışı">
-            <span><b>01</b> Web&apos;i yükle</span><i>→</i><span><b>02</b> Donanımı seç</span><i>→</i><span><b>03</b> API&apos;yi eşle</span><i>→</i><span><b>04</b> Üret</span>
+            <span><b>1</b> Dosyaları seçin</span><i>→</i><span><b>2</b> Sistem hedefi bulsun</span><i>→</i><span><b>3</b> Paketi indirin</span>
           </div>
         </div>
       </section>
@@ -1064,7 +966,7 @@ export default function Home() {
       <section className="workspace" aria-label="WebFS üretim çalışma alanı">
         <aside className="asset-panel panel" aria-label="Web varlıkları">
           <div className="panel-heading">
-            <div><span className="step-label">01</span><h2>Web varlıkları</h2></div>
+            <div><span className="step-label">1</span><h2>Dosyalar</h2></div>
             <span className="count-badge">{assets.length} dosya</span>
           </div>
 
@@ -1136,7 +1038,7 @@ export default function Home() {
           </details>
 
           <div className="asset-list-heading">
-            <span>PAKET İÇERİĞİ</span>
+            <span>Eklenen dosyalar</span>
             <button type="button" disabled={isImporting} onClick={loadDemo}>Örneği yükle</button>
           </div>
           <div className="asset-list" role="list">
@@ -1144,18 +1046,13 @@ export default function Home() {
               <div
                 role="listitem"
                 key={asset.id}
-                className={`asset-row${selectedAsset?.id === asset.id ? " is-active" : ""}`}
+                className="asset-row"
               >
-                <button
-                  type="button"
-                  className="asset-select"
-                  aria-pressed={selectedAsset?.id === asset.id}
-                  onClick={() => setSelectedId(asset.id)}
-                >
+                <div className="asset-details">
                   <span className={`file-icon file-${asset.path.split(".").pop()?.toLowerCase()}`}>{asset.path.split(".").pop()?.slice(0, 3).toUpperCase() || "BIN"}</span>
                   <span className="asset-name"><strong>{asset.path.split("/").pop()}</strong><small>{asset.path}</small></span>
                   <span className="asset-size">{formatBytes(asset.bytes.length)}</span>
-                </button>
+                </div>
                 <button
                   type="button"
                   className="remove-asset"
@@ -1170,105 +1067,86 @@ export default function Home() {
           <div className="asset-total"><span>Toplam ham boyut</span><strong>{formatBytes(totalBytes)}</strong></div>
         </aside>
 
-        <section className="preview-panel panel">
-          <div className="panel-heading">
-            <div><span className="step-label">02</span><h2>Cihaz önizlemesi</h2></div>
-            <span className="live-badge"><i /> {isLwipProject ? "KAYNAK ÖNİZLEME" : "SİMÜLASYON"}</span>
-          </div>
-
-          <div className={`device-stage${isLwipProject ? " is-legacy" : ""}`}>
-            {isLwipProject && legacyPreview ? (
-              <>
-                <div className="legacy-preview-shell">
-                  <div className="browser-bar"><i /><i /><i /><span>{entryPath}</span><b>lwIP</b></div>
-                  <iframe
-                    className="legacy-preview-frame"
-                    title="İçe aktarılan lwIP web sayfası önizlemesi"
-                    sandbox=""
-                    srcDoc={legacyPreview}
-                  />
-                </div>
-                <p className="preview-hint"><span>GÜVENLİ ÖNİZLEME</span> SSI alanları örnek değerlerle gösterilir; CGI bağlantıları cihaz bağlı olmadığı için etkisizdir.</p>
-              </>
-            ) : (
-              <>
-            <div className="device-browser">
-              <div className="browser-bar"><i /><i /><i /><span>192.168.4.1</span><b>↻</b></div>
-              <div className="device-screen">
-                <div className="device-screen-head">
-                  <span>NODE 01 · ÇEVRİMİÇİ</span>
-                  <i className="signal" aria-hidden="true"><b /><b /><b /></i>
-                </div>
-                <h3>Kontrol<br />Paneli</h3>
-                <div className="device-status">
-                  <div className={`preview-led${ledOn ? " is-on" : ""}`} aria-hidden="true"><i /></div>
-                  <div><span>LED DURUMU</span><strong>{ledOn ? "Açık" : "Kapalı"}</strong></div>
-                </div>
-                <button className="device-primary" type="button" aria-pressed={ledOn} onClick={() => setLedOn((value) => !value)}>
-                  <span className="power-symbol" aria-hidden="true">⏻</span>{ledOn ? "LED'i kapat" : "LED'i aç"}
-                </button>
-                <div className="device-counter">
-                  <div><span>BUTON SAYACI</span><strong aria-live="polite">{buttonCount.toString().padStart(2, "0")}</strong></div>
-                  <button type="button" onClick={() => setButtonCount((value) => value + 1)} aria-label="Buton sayacını bir artır">+1</button>
-                </div>
-                <button className="reset-link" type="button" onClick={() => setButtonCount(0)}>SAYACI SIFIRLA ↺</button>
-              </div>
-            </div>
-            <p className="preview-hint"><span>İPUCU</span> Bu alan gerçek cihaz API&apos;si bağlanana kadar davranışı simüle eder.</p>
-              </>
-            )}
-          </div>
-        </section>
-
         <aside className="config-panel panel" aria-label="Üretim ayarları">
           <div className="panel-heading">
-            <div><span className="step-label">03</span><h2>Üretim ayarları</h2></div>
+            <div><span className="step-label">2</span><h2>Paket</h2></div>
           </div>
 
-          <fieldset className="field-group target-options">
-            <legend>KART · FRAMEWORK · AĞ</legend>
-            <div className="target-grid">
-            {Object.values(PLATFORM_PROFILES).map((profile) => (
-              <label key={profile.id} htmlFor={`target-${profile.id}`} aria-label={`${profile.label}: ${profile.framework}, ${NETWORK_LABELS[profile.network]}, ${SUPPORT_LABELS[profile.firmwareSupport]}`} className={target === profile.id ? "is-selected" : ""}>
-                <input
-                  id={`target-${profile.id}`}
-                  type="radio"
-                  name="target"
-                  value={profile.id}
-                  checked={target === profile.id}
-                  onChange={() => selectTarget(profile.id)}
-                  aria-describedby={`target-detail-${profile.id}`}
-                />
-                <i aria-hidden="true" />
-                <span className="target-card-copy">
-                  <span><strong>{profile.label}</strong><b data-support={profile.firmwareSupport}>{SUPPORT_LABELS[profile.firmwareSupport]}</b></span>
-                  <small id={`target-detail-${profile.id}`}>{profile.framework} · {NETWORK_LABELS[profile.network]}</small>
-                </span>
-              </label>
-            ))}
+          <div className="target-mode-setting">
+            <span>HEDEF SEÇİMİ</span>
+            <div className="target-mode-control" role="group" aria-label="Hedef kart seçimi yöntemi">
+              <button
+                type="button"
+                disabled={isImporting}
+                className={targetSelectionMode === "automatic" ? "is-selected" : ""}
+                aria-pressed={targetSelectionMode === "automatic"}
+                onClick={() => selectTargetMode("automatic")}
+              >Otomatik</button>
+              <button
+                type="button"
+                disabled={isImporting}
+                className={targetSelectionMode === "manual" ? "is-selected" : ""}
+                aria-pressed={targetSelectionMode === "manual"}
+                onClick={() => selectTargetMode("manual")}
+              >Kendim seçeyim</button>
             </div>
-          </fieldset>
-
-          <div className="target-profile-summary" aria-live="polite">
-            <div><span>SEÇİLEN PROFİL</span><strong>{targetProfile.label}</strong></div>
-            <p>{targetProfile.notes[0]}</p>
-            {targetProfile.reservedPins.length > 0 && <small>Ayrılmış pinler: {targetProfile.reservedPins.join(", ")}</small>}
-            {targetProfile.maxPin === null ? <small>Pin eşlemesi hedef HAL/BSP projesinde yapılır.</small> : <button type="button" onClick={applyTargetPinDefaults}>Önerilen pinleri uygula</button>}
           </div>
 
-          {target !== "stm32cube-lwip" ? <>
-          <div className="field-group">
-            <label className="text-label" htmlFor="prefix">SEMBOL ÖNEKİ</label>
-            <div className="code-input"><span>const</span><input id="prefix" value={prefix} maxLength={12} spellCheck={false} onChange={(event) => { setPrefix(event.target.value); markDirty(); }} /><b>_*</b></div>
+          <div className={`target-profile-summary${targetSelectionMode === "automatic" ? " is-automatic" : ""}`} aria-live="polite">
+            <div>
+              <span>{targetSelectionMode === "automatic" ? "SİSTEMİN SEÇTİĞİ HEDEF" : "SEÇİLEN HEDEF"}</span>
+              <strong>{targetProfile.label}</strong>
+            </div>
+            <p>{targetSelectionMode === "automatic" ? targetRecommendation.reason : targetProfile.notes[0]}</p>
+            <small>{targetProfile.framework} · {NETWORK_LABELS[targetProfile.network]}</small>
+            {targetSelectionMode === "manual" && targetProfile.reservedPins.length > 0 && <small>Ayrılmış pinler: {targetProfile.reservedPins.join(", ")}</small>}
+            {targetSelectionMode === "manual" && (targetProfile.maxPin === null ? <small>Pin eşlemesi hedef HAL/BSP projesinde yapılır.</small> : <button type="button" onClick={applyTargetPinDefaults}>Önerilen pinleri uygula</button>)}
           </div>
 
-          <div className="settings-row">
-            <label><span>SATIR BAŞINA BYTE</span><select value={bytesPerLine} onChange={(event) => { setBytesPerLine(Number(event.target.value)); markDirty(); }}><option value={8}>8</option><option value={12}>12</option><option value={16}>16</option><option value={20}>20</option></select></label>
-            <div className="switch-setting"><span>NULL SONLANDIR</span><button type="button" role="switch" aria-label="C dizilerini null byte ile sonlandır" aria-checked={nullTerminate} className={nullTerminate ? "is-on" : ""} onClick={() => { setNullTerminate((value) => !value); markDirty(); }}><i /></button></div>
-          </div>
-          </> : <p className="hex-explainer"><strong>lwIP biçimi:</strong> Sembol adları, satır düzeni ve gerekli sonlandırmalar uyumlu <code>fsdata.c</code> için otomatik ve deterministik oluşturulur.</p>}
+          {targetSelectionMode === "manual" && (
+            <fieldset className="field-group target-options">
+              <legend>Kart ve altyapı</legend>
+              <div className="target-grid">
+              {Object.values(PLATFORM_PROFILES).map((profile) => (
+                <label key={profile.id} htmlFor={`target-${profile.id}`} aria-label={`${profile.label}: ${profile.framework}, ${NETWORK_LABELS[profile.network]}, ${SUPPORT_LABELS[profile.firmwareSupport]}`} className={target === profile.id ? "is-selected" : ""}>
+                  <input
+                    id={`target-${profile.id}`}
+                    type="radio"
+                    name="target"
+                    value={profile.id}
+                    checked={target === profile.id}
+                    onChange={() => selectTarget(profile.id)}
+                    aria-describedby={`target-detail-${profile.id}`}
+                  />
+                  <i aria-hidden="true" />
+                  <span className="target-card-copy">
+                    <span><strong>{profile.label}</strong><b data-support={profile.firmwareSupport}>{SUPPORT_LABELS[profile.firmwareSupport]}</b></span>
+                    <small id={`target-detail-${profile.id}`}>{profile.framework} · {NETWORK_LABELS[profile.network]}</small>
+                  </span>
+                </label>
+              ))}
+              </div>
+            </fieldset>
+          )}
 
-          <div className={`validation-box${hasEntry && !buildErrors.length ? " is-valid" : " is-warning"}`}>
+          {target !== "stm32cube-lwip" ? (
+            <details className="advanced-options">
+              <summary><span>Gelişmiş C ayarları</span><small>İsteğe bağlı</small><i aria-hidden="true">+</i></summary>
+              <div className="advanced-options-body">
+                <div className="field-group">
+                  <label className="text-label" htmlFor="prefix">SEMBOL ÖNEKİ</label>
+                  <div className="code-input"><span>const</span><input id="prefix" value={prefix} maxLength={12} spellCheck={false} onChange={(event) => { setPrefix(event.target.value); markDirty(); }} /><b>_*</b></div>
+                </div>
+
+                <div className="settings-row">
+                  <label><span>SATIR BAŞINA BYTE</span><select value={bytesPerLine} onChange={(event) => { setBytesPerLine(Number(event.target.value)); markDirty(); }}><option value={8}>8</option><option value={12}>12</option><option value={16}>16</option><option value={20}>20</option></select></label>
+                  <div className="switch-setting"><span>NULL SONLANDIR</span><button type="button" role="switch" aria-label="C dizilerini null byte ile sonlandır" aria-checked={nullTerminate} className={nullTerminate ? "is-on" : ""} onClick={() => { setNullTerminate((value) => !value); markDirty(); }}><i /></button></div>
+                </div>
+              </div>
+            </details>
+          ) : <p className="hex-explainer"><strong>lwIP biçimi:</strong> Sembol adları, satır düzeni ve gerekli sonlandırmalar uyumlu <code>fsdata.c</code> için otomatik ve deterministik oluşturulur.</p>}
+
+          <div className={`validation-box${hasEntry && !buildErrors.length ? "" : " is-warning"}`}>
             <i aria-hidden="true">{hasEntry && !buildErrors.length ? "✓" : "!"}</i>
             <div><strong>{!hasEntry ? "Giriş sayfası bulunamadı" : buildErrors.length ? `${buildErrors.length} ayar düzeltilmeli` : "Paket doğrulandı"}</strong><span>{!hasEntry ? "index.html veya index.shtml ekleyin" : buildErrors.length ? "Aşağıdaki tanıları kontrol edin" : `${assets.length} varlık · ${entryPath} · ${targetProfile.label}`}</span></div>
           </div>
@@ -1281,27 +1159,47 @@ export default function Home() {
           </div>
 
           <button className="generate-button" type="button" disabled={!assets.length || buildErrors.length > 0} onClick={handleGenerate}>
-            <span aria-hidden="true">⌁</span>{isLwipProject ? "lwIP fsdata + SSI/CGI üret" : targetProfile.firmwareSupport.includes("scaffold") ? "WebFS + HAL iskeleti üret" : "WebFS + kaynak firmware üret"}<i aria-hidden="true">→</i>
+            <span aria-hidden="true">⌁</span>Paketi oluştur<i aria-hidden="true">→</i>
           </button>
+          {!dirty && generated.length > 0 && (
+            <div className="package-result" role="status">
+              <i aria-hidden="true">✓</i>
+              <span><strong>Paket hazır</strong><small>{targetProfile.label} · {generated.length} dosya · ZIP</small></span>
+              <button
+                type="button"
+                onClick={() => downloadBlob(`webfs-${target}-package.zip`, createZip(generated), "application/zip")}
+              >Paketi indir <b aria-hidden="true">↓</b></button>
+            </div>
+          )}
           <p className={`build-notice${dirty ? " is-dirty" : ""}`} aria-live="polite"><i /> {notice}</p>
         </aside>
       </section>
 
       <section className="firmware-builder" id="firmware" aria-labelledby="firmware-title">
-        <div className="firmware-heading">
-          <div>
-            <p className="kicker"><span>HARDWARE LAYER</span> / DECLARATIVE FIRMWARE</p>
-            <h2 id="firmware-title">Donanım &amp; API&apos;yi tanımla</h2>
-              <p>{isLwipProject ? <>Yüklenen lwIP sayfasındaki SSI etiketleri ve CGI komutları ayrıştırıldı; kart, pin ve komut sözleşmesi tam eşleşirse hazır HAL portu, aksi durumda GPIO sürmeyen güvenli hook&apos;lar üretilir.</> : <>Hazır donanımları seçin, GPIO pinlerini belirleyin. Yüklediğiniz sayfadaki sabit <code>fetch(&apos;/api/...&apos;)</code> çağrıları otomatik bulunur ve seçtiğiniz işlemlerle karşılaştırılır.</>}</p>
-          </div>
-          <div className="runtime-badges">
-            <span className="runtime-badge"><i /> {targetProfile.label} · {targetProfile.framework}</span>
-            <span className="runtime-badge support-runtime">{SUPPORT_LABELS[targetProfile.firmwareSupport]}</span>
-            <span className="runtime-badge network-runtime">{NETWORK_LABELS[targetProfile.network]}</span>
-          </div>
-        </div>
+        <details className="firmware-disclosure">
+          <summary className="firmware-summary">
+            <span className="firmware-summary-copy">
+              <span className="kicker"><span>GELİŞMİŞ AYARLAR</span></span>
+              <span className="firmware-summary-title" id="firmware-title" role="heading" aria-level={2}>Donanım &amp; API&apos;yi tanımla</span>
+              <span className="firmware-summary-description">Pinleri, donanım özelliklerini ve web bağlantılarını gerektiğinde ayrıntılı olarak düzenleyin.</span>
+            </span>
+            <span className="disclosure-action"><b>Ayarları göster</b><i aria-hidden="true">+</i></span>
+          </summary>
 
-        <div className="firmware-layout">
+          <div className="firmware-body">
+            <div className="firmware-heading">
+              <div>
+                <h3>{isLwipProject ? "Algılanan donanım sözleşmesi" : "Donanım yapılandırması"}</h3>
+                <p>{isLwipProject ? <>Yüklenen lwIP sayfasındaki SSI etiketleri ve CGI komutları ayrıştırıldı; kart, pin ve komut sözleşmesi tam eşleşirse hazır HAL portu, aksi durumda GPIO sürmeyen güvenli hook&apos;lar üretilir.</> : <>Hazır donanımları seçin, GPIO pinlerini belirleyin. Yüklediğiniz sayfadaki sabit <code>fetch(&apos;/api/...&apos;)</code> çağrıları otomatik bulunur ve seçtiğiniz işlemlerle karşılaştırılır.</>}</p>
+              </div>
+              <div className="runtime-badges">
+                <span className="runtime-badge"><i /> {targetProfile.label} · {targetProfile.framework}</span>
+                <span className="runtime-badge support-runtime">{SUPPORT_LABELS[targetProfile.firmwareSupport]}</span>
+                <span className="runtime-badge network-runtime">{NETWORK_LABELS[targetProfile.network]}</span>
+              </div>
+            </div>
+
+            <div className="firmware-layout">
           <div className="capability-pane">
             <div className="subsection-heading">
               <div><span>04</span><h3>{isLwipProject ? "Algılanan lwIP donanım portu" : "Hazır donanım şablonları"}</h3></div>
@@ -1407,9 +1305,9 @@ export default function Home() {
                     </label>
                     <label>
                       <span>API YOLU</span>
-                      <input className="mono-input" value={channel.endpoint} spellCheck={false} onChange={(event) => updateCustomChannel(channel.id, { endpoint: event.target.value })} />
+                      <input value={channel.endpoint} spellCheck={false} onChange={(event) => updateCustomChannel(channel.id, { endpoint: event.target.value })} />
                     </label>
-                    <label className="custom-method">
+                    <label>
                       <span>METOT</span>
                       <select value={channel.method} onChange={(event) => updateCustomChannel(channel.id, { method: event.target.value as DiscoveredEndpoint["method"] })}>
                         <option value="GET">GET</option>
@@ -1430,7 +1328,7 @@ export default function Home() {
                       </select>
                     </label>
                     {channel.kind !== "custom-hook" ? (
-                      <label className="custom-pin">
+                      <label>
                         <span>GPIO</span>
                         {targetProfile.maxPin === null ? (
                           <output className="hal-pin-output">HAL</output>
@@ -1475,7 +1373,7 @@ export default function Home() {
                   <div><strong>{assetInspection.ssiBindings.length}</strong><span>SSI ETİKETİ</span></div>
                   <div><strong>{assetInspection.cgiActions.length}</strong><span>CGI EYLEMİ</span></div>
                 </div>
-                <ul className="route-list legacy-route-list">
+                <ul className="route-list">
                   {assetInspection.ssiBindings.map((binding) => (
                     <li key={`ssi-${binding.tag}`}><b>SSI</b><code>{binding.tag}</code><span>{binding.assetPath}</span><i aria-label="Algılandı">✓</i></li>
                   ))}
@@ -1534,46 +1432,14 @@ export default function Home() {
               <p><strong>{isLwipProject ? "Güvenli üretim sınırı" : "Sistem neyi bilemez?"}</strong> {isLwipProject ? "Kart modeli ve pinler kaynakta açıkça bulunursa doğrulanmış preset kullanılır. Belirsiz donanımda sistem GPIO tahmini yapmaz ve güvenli HAL hook'u üretir." : "HTML dosyası sensör modelini, motor sürücüsünü veya kablolamayı güvenli biçimde söylemez. Hazır şablonu seçin; bilinmeyen aygıtta özel hook oluşturup aygıta özgü sürücüyü bağlayın."}</p>
             </div>
           </aside>
-        </div>
-      </section>
-
-      <section className="output-section" id="integration">
-        <div className="output-heading">
-          <div>
-            <p className="kicker"><span>GENERATED OUTPUT</span> / WEB + API + FIRMWARE</p>
-            <h2>Hedefe özel kaynak paketi</h2>
-          </div>
-          <button type="button" className="download-package" onClick={() => downloadBlob(`webfs-${target}-package.zip`, createZip(generated), "application/zip")} disabled={dirty}>
-            <span aria-hidden="true">↓</span> Paketi indir <small>.ZIP</small>
-          </button>
-        </div>
-        <div className="code-window">
-          <div className="code-tabs">
-            <div aria-label="Üretilen dosyalar">
-              {generated.map((file) => (
-                <button key={file.name} type="button" aria-pressed={activeFile?.name === file.name} className={activeFile?.name === file.name ? "is-active" : ""} onClick={() => setActiveOutput(file.name)}>{file.name}</button>
-              ))}
-            </div>
-            <div className="code-actions">
-              <span>{activeFile ? activeFileLineCount : 0} satır{activePreviewIsTruncated ? " · önizleme kısaltıldı" : ""}</span>
-              <button type="button" disabled={dirty} onClick={copyOutput}>{copied ? "Kopyalandı ✓" : "Kopyala"}</button>
-              <button type="button" disabled={dirty} onClick={() => activeFile && downloadBlob(activeFile.name, activeFile.content, "text/plain;charset=utf-8")}>İndir ↓</button>
             </div>
           </div>
-          <pre aria-label={`${activeFile?.name ?? "Üretilen dosya"} kod önizlemesi`}><code>{activePreviewContent}</code></pre>
-        </div>
-        <div className="integration-strip">
-          <div><span className="strip-number">01</span><p><strong>Paketi hedef projeye ekle</strong><small>{primaryFirmwareFile(target)}</small></p></div>
-          <i>→</i>
-          <div><span className="strip-number">02</span><p><strong>Ağ ve pinleri doğrula</strong><small>{NETWORK_LABELS[targetProfile.network]}</small></p></div>
-          <i>→</i>
-          <div><span className="strip-number">03</span><p><strong>Hedef toolchain ile derle</strong><small>{targetProfile.framework}</small></p></div>
-        </div>
+        </details>
       </section>
 
       <footer>
-        <span>WEBFS STUDIO · WEB-TO-FIRMWARE GENERATOR</span>
-        <span>UTF-8 & BINARY SAFE <i /> TARAYICI İÇİNDE ÇALIŞIR</span>
+        <span>WebFS Studio</span>
+        <span>UTF-8 ve binary güvenli <i /> Dosyalarınız yerel kalır</span>
       </footer>
     </main>
   );

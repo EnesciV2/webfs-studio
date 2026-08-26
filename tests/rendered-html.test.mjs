@@ -78,7 +78,7 @@ async function render() {
   );
 }
 
-test("server-renders the six-target WebFS Studio application", async () => {
+test("server-renders the automatic WebFS Studio workflow", async () => {
   const response = await render();
   assert.equal(response.status, 200);
   assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/i);
@@ -86,28 +86,33 @@ test("server-renders the six-target WebFS Studio application", async () => {
   const html = await response.text();
   assert.match(html, /<html lang="tr">/i);
   assert.match(html, /<title>WebFS Studio\b/i);
-  assert.match(html, /FULL-STACK EMBEDDED/);
-  assert.match(html, /ESP32, Arduino, STM32 ve diğer kartlar/);
+  assert.match(html, /YEREL DÖNÜŞTÜRME/);
+  assert.match(html, /Web dosyalarınız/);
+  assert.match(html, /Dosyalar cihazınızdan çıkmaz/);
+  assert.match(html, /Gelişmiş ayarlar/);
   assert.match(html, /Donanım &amp; API/);
-  assert.match(html, /KART · FRAMEWORK · AĞ/);
-  assert.match(html, /Arduino ESP32/);
-  assert.match(html, /Arduino Mega 2560 \+ W5500/);
-  assert.match(html, /STM32duino Nucleo \+ W5500/);
-  assert.match(html, /STM32Cube \+ lwIP/);
-  assert.match(html, /ESP-IDF/);
+  assert.match(html, /HEDEF SEÇİMİ/);
+  assert.match(html, /Otomatik/);
+  assert.match(html, /Kendim seçeyim/);
+  assert.match(html, /SİSTEMİN SEÇTİĞİ HEDEF/);
   assert.match(html, /Generic C\/HAL/);
-  assert.match(html, /Kaynak üretimi/);
-  assert.match(html, /Deneysel kaynak/);
-  assert.match(html, /Entegrasyon iskeleti/);
+  assert.match(html, /Kart bilgisi bulunamadı; güvenli ve taşınabilir C\/HAL profili seçildi/);
   assert.match(html, /Portable HAL/);
-  assert.match(html, /Hedefe özel kaynak paketi/);
-  assert.match(html, /Hedef toolchain ile derle/);
+  assert.match(html, /Paketi oluştur/);
+  assert.match(html, /Paket hazır/);
+  assert.match(html, /Paketi indir/);
+  assert.doesNotMatch(html, /Kart ve altyapı/);
+  assert.doesNotMatch(html, /Önizleme|SİMÜLASYON/);
+  assert.doesNotMatch(html, /Hedefe özel kaynak paketi/);
+  assert.doesNotMatch(html, /Üretilen dosyaları incele/);
+  assert.doesNotMatch(html, /Hedef toolchain ile derle/);
   assert.doesNotMatch(html, /codex-preview|react-loading-skeleton|Building your site/i);
 });
 
 test("keeps product metadata and wires the target-aware generators", async () => {
-  const [page, firmware, platforms, portable, layout, packageJson, gitignore] = await Promise.all([
+  const [page, recommendation, firmware, platforms, portable, layout, packageJson, gitignore] = await Promise.all([
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/target-recommendation.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/firmware.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/platforms.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/portable-firmware.ts", import.meta.url), "utf8"),
@@ -122,9 +127,16 @@ test("keeps product metadata and wires the target-aware generators", async () =>
   assert.match(page, /discoverApiEndpoints/);
   assert.match(page, /PLATFORM_PROFILES/);
   assert.match(page, /type FirmwareTarget/);
+  assert.match(page, /type TargetSelectionMode = "automatic" \| "manual"/);
+  assert.match(page, /useState<TargetSelectionMode>\("automatic"\)/);
+  assert.match(page, /recommendFirmwareTarget/);
   assert.match(page, /const TARGET_DEFAULT_PINS: Record<FirmwareTarget/);
   assert.match(page, /Object\.values\(PLATFORM_PROFILES\)\.map/);
   assert.match(page, /onChange=\{\(\) => selectTarget\(profile\.id\)\}/);
+  assert.match(page, /targetSelectionMode === "manual"/);
+  assert.match(page, /aria-pressed=\{targetSelectionMode === "automatic"\}/);
+  assert.match(page, /createZip\(generated\)/);
+  assert.match(page, /"application\/zip"/);
   assert.match(
     page,
     /generateFirmwareFiles\(\s*firmwareConfig,\s*discoveredEndpoints,\s*prefix,\s*target,/,
@@ -132,7 +144,8 @@ test("keeps product metadata and wires the target-aware generators", async () =>
   assert.match(page, /Donanım &amp; API&apos;yi tanımla/);
   assert.match(page, /DC motor/);
   assert.match(page, /Özel I\/O ve sürücü hook/);
-  assert.match(page, /targetProfile\.firmwareSupport\.includes\("scaffold"\)/);
+  assert.match(recommendation, /return recommendation\("generic-hal", "fallback"\)/);
+  assert.match(recommendation, /project\?\.dialect === "lwip-httpd-ssi-cgi"/);
 
   assert.match(firmware, /import \{ generatePortableFirmwareFiles \} from "\.\/portable-firmware"/);
   assert.match(firmware, /target: FirmwareTarget = "arduino-esp32"/);
@@ -152,16 +165,104 @@ test("keeps product metadata and wires the target-aware generators", async () =>
   assert.match(layout, /openGraph/);
   assert.match(layout, /\/og-multiboard\.png/);
   assert.doesNotMatch(page, /SkeletonPreview|codex-preview/);
+  assert.doesNotMatch(page, /selectedId|selectedAsset|setSelectedId|asset-select|apple-refresh/);
   assert.doesNotMatch(packageJson, /react-loading-skeleton/);
+  assert.doesNotMatch(packageJson, /drizzle-(?:orm|kit)|db:generate/);
   assert.match(gitignore, /^\/http\/$/m);
 
   await assert.rejects(
     access(new URL("../app/_sites-preview/SkeletonPreview.tsx", import.meta.url)),
   );
-  await access(new URL("../public/og.png", import.meta.url));
-  await access(new URL("../public/og-firmware.png", import.meta.url));
+  await assert.rejects(access(new URL("../app/chatgpt-auth.ts", import.meta.url)));
+  await assert.rejects(access(new URL("../public/og.png", import.meta.url)));
+  await assert.rejects(access(new URL("../public/og-firmware.png", import.meta.url)));
   await access(new URL("../public/og-multiboard.png", import.meta.url));
   await access(new URL(".openai/hosting.json", templateRoot));
+});
+
+test("automatic target recommendation uses explicit evidence and a safe fallback", async () => {
+  const server = await createServer({
+    root: fileURLToPath(templateRoot),
+    configFile: false,
+    appType: "custom",
+    logLevel: "silent",
+    server: { middlewareMode: true },
+  });
+
+  const webAsset = (content, path = "/index.html") => ({
+    id: path,
+    path,
+    mime: "text/html; charset=utf-8",
+    bytes: new TextEncoder().encode(content),
+  });
+  const sourceFile = (relativePath, content) => {
+    const bytes = new TextEncoder().encode(content);
+    return {
+      relativePath,
+      name: relativePath.split("/").at(-1),
+      type: "text/plain",
+      size: bytes.length,
+      lastModified: 0,
+      bytes,
+    };
+  };
+
+  try {
+    const { recommendFirmwareTarget } = await server.ssrLoadModule("/app/target-recommendation.ts");
+    const ambiguousHtml = webAsset(`<!doctype html><button data-motor="start">Motor</button><output id="temperature"></output>`);
+
+    assert.equal(recommendFirmwareTarget({ assets: [ambiguousHtml] }).target, "generic-hal");
+    assert.equal(
+      recommendFirmwareTarget({
+        assets: [ambiguousHtml],
+        project: {
+          dialect: "lwip-httpd-ssi-cgi",
+          detectedBoard: null,
+          ssiBindings: [],
+          cgiActions: [],
+        },
+      }).target,
+      "stm32cube-lwip",
+    );
+    assert.equal(
+      recommendFirmwareTarget({
+        assets: [ambiguousHtml],
+        sourceFiles: [sourceFile("main/main.c", `#include "esp_http_server.h"\nvoid app_main(void) {}`)],
+      }).target,
+      "esp-idf",
+    );
+    assert.equal(
+      recommendFirmwareTarget({
+        assets: [ambiguousHtml],
+        sourceFiles: [sourceFile("panel.ino", `// Arduino ESP32\n#include <WiFi.h>\nvoid setup(){} void loop(){}`)],
+      }).target,
+      "arduino-esp32",
+    );
+    assert.equal(
+      recommendFirmwareTarget({
+        assets: [ambiguousHtml],
+        sourceFiles: [sourceFile("mega.ino", `// Arduino Mega 2560 + W5500\n#include <Ethernet.h>`)],
+      }).target,
+      "arduino-mega-w5500",
+    );
+    assert.equal(
+      recommendFirmwareTarget({
+        assets: [ambiguousHtml],
+        sourceFiles: [sourceFile("nucleo.ino", `// STM32duino + W5500\n#include <Ethernet.h>\n#define ARDUINO_ARCH_STM32 1`)],
+      }).target,
+      "stm32duino-w5500",
+    );
+    assert.equal(
+      recommendFirmwareTarget({ assets: [webAsset(`<!-- webfs-target=esp-idf --><main></main>`)] }).target,
+      "esp-idf",
+    );
+    assert.equal(
+      recommendFirmwareTarget({ assets: [webAsset(`<meta name="webfs-target" content="arduino-esp32">`)] }).target,
+      "arduino-esp32",
+    );
+  } finally {
+    await server.close();
+  }
 });
 
 test("platform catalog defines six explicit capability and memory profiles", async () => {
@@ -418,13 +519,19 @@ test("folder import replaces the project while added files update matching asset
   assert.match(page, /updateAssets\(\s*combinedAssets,/);
   assert.match(page, /setUsingStarterDemo\(false\)/);
   assert.match(page, /setUsingStarterDemo\(true\)/);
-  assert.match(page, /setTarget\("stm32cube-lwip"\)/);
+  assert.match(page, /const detectedRecommendation = recommendFirmwareTarget\(\{\s*assets: combinedAssets,\s*project: combinedProject,\s*sourceFiles,/);
+  assert.match(page, /!replaceProject && detectedRecommendation\.source === "fallback"\s*\? targetRecommendation/);
+  assert.match(page, /targetSelectionMode === "automatic"/);
+  assert.doesNotMatch(page, /setTarget\("stm32cube-lwip"\)/);
   assert.match(page, /importInFlightRef\.current/);
   assert.match(page, /boardPreset: assetInspection\.detectedBoard/);
-  assert.match(page, /reconcileImportedProject\(current, next\)/);
+  assert.match(page, /reconcileImportedProject\(importedProject, next\)/);
   assert.doesNotMatch(page, /detectedBoard:\s*[^\n]*\?\?\s*current\.detectedBoard/);
-  assert.match(page, /createSandboxedLegacyPreview\(entryAsset, assets\)/);
-  assert.match(page, /CODE_PREVIEW_LIMIT/);
+  assert.doesNotMatch(page, /createSandboxedLegacyPreview/);
+  assert.doesNotMatch(page, /CODE_PREVIEW_LIMIT/);
+  assert.doesNotMatch(page, /className="preview-panel/);
+  assert.doesNotMatch(page, /className="output-section/);
+  assert.doesNotMatch(page, /activeOutput|setActiveOutput|copyOutput/);
   assert.doesNotMatch(page, /uniquePath\(/);
 });
 

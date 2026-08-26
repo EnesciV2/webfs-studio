@@ -1,7 +1,7 @@
 # WebFS Studio
 
 WebFS Studio; HTML, CSS, JavaScript, görsel ve diğer web varlıklarını gömülü
-sistemlerde kullanılabilecek C byte dizilerine dönüştüren, seçilen kart ve ağ
+sistemlerde kullanılabilecek C byte dizilerine dönüştüren, algılanan kart ve ağ
 profiline göre kaynak kod veya entegrasyon iskeleti oluşturan tarayıcı tabanlı
 bir araçtır.
 
@@ -15,6 +15,8 @@ olarak değerlendirilmemelidir.
 - Eski STM32/lwIP `http/fs` klasörlerini, `.shtml`, SSI ve CGI yapılarını otomatik tanıma
 - `fs/` web kökünü ayırıp `httpd.c`, `fs.c`, eski `fsdata.c` ve build araçlarını web paketinden çıkarma
 - UTF-8 ve binary-safe hexadecimal C dizisi dönüşümü
+- Kaynak/proje işaretlerinden otomatik hedef önerisi; kanıt yoksa güvenli Generic C/HAL geri dönüşü
+- İsteğe bağlı “Kendim seçeyim” modu ile hedef profilini elle geçersiz kılma
 - Altı kart/framework/ağ profili ve açık destek seviyesi
 - Yol, MIME tipi, byte uzunluğu ve arama fonksiyonunu içeren WebFS manifesti
 - LED, buton, PWM motor, sıcaklık sensörü, röle ve servo şablonları
@@ -122,9 +124,10 @@ POST /api/button/reset
 ```
 
 Bir HTML dosyası sensör modelini, motor sürücüsünü, ağ donanımını veya
-kablolamayı güvenli biçimde belirleyemez. Kart profili, pinler ve donanım
-özellikleri arayüzden seçilmeli; üretilen uyarılar hedef kartın şeması ve
-dokümantasyonuyla karşılaştırılmalıdır.
+kablolamayı güvenli biçimde belirleyemez. Uygulama açık proje işaretlerini
+otomatik kullanır; yeterli kanıt yoksa GPIO tahmini yapmak yerine Generic C/HAL
+profiline döner. Gerekirse “Kendim seçeyim” modu kullanılmalı; pinler ve donanım
+özellikleri hedef kartın şeması ve dokümantasyonuyla karşılaştırılmalıdır.
 
 > Çıktıdaki “HEX”, C içindeki hexadecimal byte dizisidir; Intel HEX firmware
 > dosyası değildir.
